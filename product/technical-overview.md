@@ -160,6 +160,37 @@ Uses `tracing` with levels:
 
 ## Future Architecture Considerations
 
+### CD/Deployment Reliability (P1)
+
+**Current Gaps:**
+- No concurrency protection - parallel `migrate` runs can race
+- No timeouts - long-running migrations can hang indefinitely
+- Single exit code - can't distinguish connection vs execution errors
+- Human-readable output only - harder to parse in CI/CD scripts
+
+**Planned Implementation:**
+
+1. **Advisory Locking** (`tracking.rs`)
+   - Use `pg_advisory_lock(hash)` with consistent lock ID (e.g., hash of database name)
+   - Acquire before reading migration status, release after completion
+   - `pg_try_advisory_lock()` with timeout for non-blocking check
+   - Lock automatically released on connection close (safety net)
+
+2. **Timeouts** (`connection.rs`, `common.rs`)
+   - Connection timeout via `PgPoolOptions::connect_timeout()`
+   - Statement timeout via `SET statement_timeout = X` per connection
+   - Overall timeout via `tokio::time::timeout()` wrapper
+
+3. **JSON Output** (`cli.rs`, operations)
+   - Global `--json` flag parsed in CLI
+   - Structured output type with serde serialization
+   - Consistent schema: `{"status": "ok|error", "migrations": [...], "error": {...}}`
+
+4. **Distinct Exit Codes** (`main.rs`)
+   - Define error enum with exit code mapping
+   - Catch specific error types and map to codes
+   - Document exit codes in `--help` output
+
 ### SQLite Support (Deprioritized)
 
 Abstract database operations behind trait:

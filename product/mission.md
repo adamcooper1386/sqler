@@ -31,3 +31,4 @@ sqler succeeds when:
 - Environment-specific seeding "just works" based on file naming
 - The tool stays out of your way and does exactly what you expect
 - You never have to fight the tool to accomplish a database task
+- Deployments are safe: concurrent runs don't corrupt state, failures are clear and recoverable
