@@ -141,20 +141,28 @@ src/
 **Integration Tests:**
 - Located in `tests/integration/`
 - Test the full binary against a real PostgreSQL database
-- Add new test cases to `tests/integration/test_cases/` for new features
 - Test fixtures (SQL files) are in `tests/integration/fixtures/sql/`
-- When adding a new command or modifying behavior, add corresponding integration tests
+
+**Integration Test Requirements:**
+- **New Features**: Must include integration tests in `tests/integration/test_cases/` that verify CLI flags, environment variables, and observable behavior
+- **Bug Fixes**: Must include a regression test that would have caught the bug
+- **New Commands**: Add a new test case file (e.g., `07_new_command.sh`)
+- **New Flags/Options**: Add tests to existing or new test case file verifying the flag works as documented
+
+Test case files should verify:
+1. The feature works with environment variables
+2. CLI flags override environment variables when applicable
+3. Error cases produce helpful messages
+4. Observable output/behavior matches documentation
 
 ## Environment Variables
 
-Current (being migrated):
-- `DO_KAPI_DATABASE_URL`, `DEV_KAPI_DATABASE_URL` - App DB
-- `DO_DATABASE_URL`, `DEV_POSTGRES_URL` - Root DB
-
-Target:
-- `DATABASE_URL` - Primary connection
-- `ROOT_DATABASE_URL` - Admin connection (optional)
+- `DATABASE_URL` - Primary database connection (required)
+- `ROOT_DATABASE_URL` - Admin connection for create/drop (optional, falls back to DATABASE_URL)
+- `SQLER_ENV` - Environment for seed filtering: dev, prod, staging (default: dev)
 - `SQLER_DIR` - SQL files location override
+
+All can be overridden via CLI flags: `--database-url`, `--root-database-url`, `--env`, `--sql-dir`
 
 ## Common Commands
 

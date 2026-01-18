@@ -3,7 +3,7 @@
 //! This tool provides commands for managing the database lifecycle including
 //! creating, dropping, migrating, and seeding the database.
 
-use anyhow::Result;
+use anyhow::{anyhow, Result};
 use clap::Parser;
 use tracing_subscriber::EnvFilter;
 
@@ -39,20 +39,35 @@ async fn main() -> Result<()> {
         log_env_diagnostics();
     }
 
+    // Helper to get database URL (required for most commands)
+    let get_db_url = || -> Result<String> {
+        cli.database_url
+            .clone()
+            .ok_or_else(|| anyhow!("DATABASE_URL not set. Use --database-url or set DATABASE_URL environment variable."))
+    };
+
+    // Helper to get root database URL (falls back to database URL)
+    let get_root_url = || -> Result<String> {
+        cli.root_database_url
+            .clone()
+            .or_else(|| cli.database_url.clone())
+            .ok_or_else(|| anyhow!("Neither ROOT_DATABASE_URL nor DATABASE_URL is set. Use --root-database-url, --database-url, or set environment variables."))
+    };
+
     match cli.command {
-        Commands::CreateDb => create_db().await?,
-        Commands::DropDb => drop_db().await?,
-        Commands::RecreateDb => recreate_db().await?,
-        Commands::CleanDb => clean_db().await?,
+        Commands::CreateDb => create_db(&get_root_url()?).await?,
+        Commands::DropDb => drop_db(&get_root_url()?).await?,
+        Commands::RecreateDb => recreate_db(&get_root_url()?).await?,
+        Commands::CleanDb => clean_db(&get_db_url()?).await?,
         Commands::Migrate {
             filename,
             force,
             status,
-        } => migrate(filename, force, status).await?,
-        Commands::Seed { filename } => seed(filename).await?,
-        Commands::SetPermissions => set_permissions().await?,
-        Commands::Query { sql } => query(sql).await?,
-        Commands::QueryFile { file } => query_file(file).await?,
+        } => migrate(&get_db_url()?, filename, force, status).await?,
+        Commands::Seed { filename } => seed(&get_db_url()?, &cli.env, filename).await?,
+        Commands::SetPermissions => set_permissions(&get_root_url()?).await?,
+        Commands::Query { sql } => query(&get_db_url()?, sql).await?,
+        Commands::QueryFile { file } => query_file(&get_db_url()?, file).await?,
     }
 
     Ok(())

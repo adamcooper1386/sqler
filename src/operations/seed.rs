@@ -6,12 +6,12 @@ use anyhow::Result;
 use std::path::PathBuf;
 use tracing::{debug, info, warn};
 
-use crate::connection::{get_db_url, new_db_pool};
+use crate::connection::{log_env_diagnostics, new_db_pool};
 use crate::file_utils::{find_sql_file_by_pattern, get_sql_dir, should_include_seed_file};
 use crate::operations::common::execute_sql_file;
 
 /// Run seed scripts (all or specific file)
-pub async fn seed(filename: Option<String>) -> Result<()> {
+pub async fn seed(db_url: &str, env: &str, filename: Option<String>) -> Result<()> {
     let sql_dir = get_sql_dir()?;
     let seeds_dir = sql_dir.join("seeds");
 
@@ -22,10 +22,10 @@ pub async fn seed(filename: Option<String>) -> Result<()> {
         ));
     }
 
-    let db = match new_db_pool(&get_db_url(), 5).await {
+    let db = match new_db_pool(db_url, 5).await {
         Ok(pool) => pool,
         Err(e) => {
-            crate::connection::log_env_diagnostics();
+            log_env_diagnostics();
             return Err(anyhow::anyhow!(
                 "Failed to connect to database for seeding: {}",
                 e
@@ -33,12 +33,8 @@ pub async fn seed(filename: Option<String>) -> Result<()> {
         }
     };
 
-    // Determine environment filter
-    let env_filter = if std::env::var("DO_KAPI_DATABASE_URL").is_ok() {
-        Some("prod")
-    } else {
-        Some("dev")
-    };
+    // Use environment from CLI/env var
+    let env_filter = Some(env);
 
     info!("Environment filter for seeds: {:?}", env_filter);
 

@@ -7,17 +7,17 @@ use sqlx::Row;
 use std::fs;
 use tracing::{debug, info, warn};
 
-use crate::connection::{get_db_url, new_db_pool};
+use crate::connection::{log_env_diagnostics, new_db_pool};
 use crate::parser::split_sql_statements;
 
 /// Execute a raw SQL query
-pub async fn query(sql: String) -> Result<()> {
+pub async fn query(db_url: &str, sql: String) -> Result<()> {
     warn!("Executing raw SQL query - be careful!");
 
-    let db = match new_db_pool(&get_db_url(), 5).await {
+    let db = match new_db_pool(db_url, 5).await {
         Ok(pool) => pool,
         Err(e) => {
-            crate::connection::log_env_diagnostics();
+            log_env_diagnostics();
             return Err(anyhow::anyhow!(
                 "Failed to connect to database for query execution: {}",
                 e
@@ -122,7 +122,7 @@ pub async fn query(sql: String) -> Result<()> {
 }
 
 /// Execute SQL from a file
-pub async fn query_file(file_path: String) -> Result<()> {
+pub async fn query_file(db_url: &str, file_path: String) -> Result<()> {
     warn!("Executing SQL from file: {} - be careful!", file_path);
 
     // Read the file
@@ -132,7 +132,7 @@ pub async fn query_file(file_path: String) -> Result<()> {
     info!("Read {} bytes from {}", sql.len(), file_path);
 
     // Delegate to the query function
-    query(sql).await
+    query(db_url, sql).await
 }
 
 #[cfg(test)]

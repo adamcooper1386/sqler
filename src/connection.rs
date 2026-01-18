@@ -10,89 +10,19 @@ pub type Db = Pool<Postgres>;
 pub fn log_env_diagnostics() {
     tracing::debug!("Database environment variables diagnostic:");
 
-    let db_vars = ["DO_KAPI_DATABASE_URL", "DEV_KAPI_DATABASE_URL"];
-    let root_vars = ["DO_DATABASE_URL", "DEV_POSTGRES_URL"];
+    let vars = ["DATABASE_URL", "ROOT_DATABASE_URL", "SQLER_ENV", "SQLER_DIR"];
 
-    tracing::debug!("Application database URLs:");
-    for var in &db_vars {
+    for var in &vars {
         match std::env::var(var) {
-            Ok(val) => tracing::debug!("  {} = {}", var, mask_password(&val)),
+            Ok(val) => {
+                if var.contains("URL") {
+                    tracing::debug!("  {} = {}", var, mask_password(&val));
+                } else {
+                    tracing::debug!("  {} = {}", var, val);
+                }
+            }
             Err(_) => tracing::debug!("  {} = (not set)", var),
         }
-    }
-
-    tracing::debug!("Root/admin database URLs:");
-    for var in &root_vars {
-        match std::env::var(var) {
-            Ok(val) => tracing::debug!("  {} = {}", var, mask_password(&val)),
-            Err(_) => tracing::debug!("  {} = (not set)", var),
-        }
-    }
-
-    tracing::debug!("All environment variables starting with 'D':");
-    let mut d_vars: Vec<(String, String)> = std::env::vars()
-        .filter(|(k, _)| k.starts_with("D"))
-        .collect();
-    d_vars.sort_by(|a, b| a.0.cmp(&b.0));
-
-    for (key, value) in d_vars {
-        if key.to_uppercase().contains("URL") || key.to_uppercase().contains("DATABASE") {
-            tracing::debug!("  {} = {}", key, mask_password(&value));
-        } else {
-            tracing::debug!("  {} = {}", key, value);
-        }
-    }
-}
-
-/// Get the application database URL from environment variables
-/// Prefers DO_KAPI_DATABASE_URL (production) over DEV_KAPI_DATABASE_URL (development)
-pub fn get_db_url() -> String {
-    tracing::debug!("Looking for application database URL...");
-
-    if let Ok(url) = std::env::var("DO_KAPI_DATABASE_URL") {
-        tracing::debug!("Using production database URL from DO_KAPI_DATABASE_URL");
-        tracing::trace!("Database URL: {}", mask_password(&url));
-        url
-    } else if let Ok(url) = std::env::var("DEV_KAPI_DATABASE_URL") {
-        tracing::debug!("Using development database URL from DEV_KAPI_DATABASE_URL");
-        tracing::trace!("Database URL: {}", mask_password(&url));
-        url
-    } else {
-        tracing::error!("Neither DO_KAPI_DATABASE_URL nor DEV_KAPI_DATABASE_URL is set");
-        tracing::debug!(
-            "Available environment variables starting with 'D': {:?}",
-            std::env::vars()
-                .filter(|(k, _)| k.starts_with("D"))
-                .map(|(k, _)| k)
-                .collect::<Vec<_>>()
-        );
-        panic!("Neither DO_KAPI_DATABASE_URL nor DEV_KAPI_DATABASE_URL is set")
-    }
-}
-
-/// Get the root database URL for administrative operations (create/drop database)
-/// Prefers DO_DATABASE_URL (production) over DEV_POSTGRES_URL (development)
-pub fn get_root_db_url() -> String {
-    tracing::debug!("Looking for root database URL...");
-
-    if let Ok(url) = std::env::var("DO_DATABASE_URL") {
-        tracing::debug!("Using production root URL from DO_DATABASE_URL");
-        tracing::trace!("Root URL: {}", mask_password(&url));
-        url
-    } else if let Ok(url) = std::env::var("DEV_POSTGRES_URL") {
-        tracing::debug!("Using development root URL from DEV_POSTGRES_URL");
-        tracing::trace!("Root URL: {}", mask_password(&url));
-        url
-    } else {
-        tracing::error!("Neither DO_DATABASE_URL nor DEV_POSTGRES_URL is set");
-        tracing::debug!(
-            "Available environment variables starting with 'D': {:?}",
-            std::env::vars()
-                .filter(|(k, _)| k.starts_with("D"))
-                .map(|(k, _)| k)
-                .collect::<Vec<_>>()
-        );
-        panic!("Neither DO_DATABASE_URL nor DEV_POSTGRES_URL is set")
     }
 }
 
@@ -163,71 +93,6 @@ fn mask_password(url: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use serial_test::serial;
-
-    #[test]
-    #[serial]
-    fn test_get_db_url_with_do_url() {
-        std::env::set_var("DO_KAPI_DATABASE_URL", "postgres://prod");
-        std::env::set_var("DEV_KAPI_DATABASE_URL", "postgres://dev");
-
-        assert_eq!(get_db_url(), "postgres://prod");
-
-        std::env::remove_var("DO_KAPI_DATABASE_URL");
-        std::env::remove_var("DEV_KAPI_DATABASE_URL");
-    }
-
-    #[test]
-    #[serial]
-    fn test_get_db_url_with_dev_url_only() {
-        std::env::remove_var("DO_KAPI_DATABASE_URL");
-        std::env::set_var("DEV_KAPI_DATABASE_URL", "postgres://dev");
-
-        assert_eq!(get_db_url(), "postgres://dev");
-
-        std::env::remove_var("DEV_KAPI_DATABASE_URL");
-    }
-
-    #[test]
-    #[serial]
-    #[should_panic(expected = "Neither DO_KAPI_DATABASE_URL nor DEV_KAPI_DATABASE_URL")]
-    fn test_get_db_url_missing_both() {
-        std::env::remove_var("DO_KAPI_DATABASE_URL");
-        std::env::remove_var("DEV_KAPI_DATABASE_URL");
-        get_db_url();
-    }
-
-    #[test]
-    #[serial]
-    fn test_get_root_db_url_with_do_url() {
-        std::env::set_var("DO_DATABASE_URL", "postgres://prod_root");
-        std::env::set_var("DEV_POSTGRES_URL", "postgres://dev_root");
-
-        assert_eq!(get_root_db_url(), "postgres://prod_root");
-
-        std::env::remove_var("DO_DATABASE_URL");
-        std::env::remove_var("DEV_POSTGRES_URL");
-    }
-
-    #[test]
-    #[serial]
-    fn test_get_root_db_url_with_dev_url_only() {
-        std::env::remove_var("DO_DATABASE_URL");
-        std::env::set_var("DEV_POSTGRES_URL", "postgres://dev_root");
-
-        assert_eq!(get_root_db_url(), "postgres://dev_root");
-
-        std::env::remove_var("DEV_POSTGRES_URL");
-    }
-
-    #[test]
-    #[serial]
-    #[should_panic(expected = "Neither DO_DATABASE_URL nor DEV_POSTGRES_URL")]
-    fn test_get_root_db_url_missing_both() {
-        std::env::remove_var("DO_DATABASE_URL");
-        std::env::remove_var("DEV_POSTGRES_URL");
-        get_root_db_url();
-    }
 
     #[test]
     fn test_mask_password_standard_url() {

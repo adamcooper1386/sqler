@@ -7,7 +7,7 @@ use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use tracing::{debug, info, warn};
 
-use crate::connection::{get_db_url, new_db_pool, Db};
+use crate::connection::{log_env_diagnostics, new_db_pool, Db};
 use crate::file_utils::{find_sql_file_recursive, get_sql_dir, list_sql_files_recursive};
 use crate::operations::common::execute_sql_file;
 use crate::operations::tracking::{
@@ -17,7 +17,12 @@ use crate::operations::tracking::{
 };
 
 /// Run migrations (all or specific file) with tracking support
-pub async fn migrate(filename: Option<String>, force: bool, status: bool) -> Result<()> {
+pub async fn migrate(
+    db_url: &str,
+    filename: Option<String>,
+    force: bool,
+    status: bool,
+) -> Result<()> {
     let sql_dir = get_sql_dir()?;
     let migrations_dir = sql_dir.join("migrations");
 
@@ -28,10 +33,10 @@ pub async fn migrate(filename: Option<String>, force: bool, status: bool) -> Res
         ));
     }
 
-    let db = match new_db_pool(&get_db_url(), 5).await {
+    let db = match new_db_pool(db_url, 5).await {
         Ok(pool) => pool,
         Err(e) => {
-            crate::connection::log_env_diagnostics();
+            log_env_diagnostics();
             return Err(anyhow::anyhow!(
                 "Failed to connect to database for migrations: {}",
                 e

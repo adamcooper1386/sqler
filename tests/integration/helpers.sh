@@ -34,9 +34,10 @@ TEST_APP_URL="postgres://${TEST_DB_USER}:${TEST_DB_PASSWORD}@${TEST_DB_HOST}:${T
 TEST_ROOT_URL="postgres://${TEST_ROOT_USER}:${TEST_ROOT_PASSWORD}@${TEST_DB_HOST}:${TEST_DB_PORT}/${TEST_ROOT_DB}"
 
 # Export for sqler
-export DEV_KAPI_DATABASE_URL="$TEST_APP_URL"
-export DEV_POSTGRES_URL="$TEST_ROOT_URL"
+export DATABASE_URL="$TEST_APP_URL"
+export ROOT_DATABASE_URL="$TEST_ROOT_URL"
 export SQLER_DIR="$TEST_SQL_DIR"
+export SQLER_ENV="dev"
 
 # Print a test section header
 test_section() {

@@ -9,8 +9,21 @@ use std::path::PathBuf;
 #[command(name = "sqler")]
 #[command(author, version, about, long_about = None)]
 pub struct Cli {
-    /// Path to SQL files directory (can be set via SQLER_DIR env var)
-    #[arg(long, global = true, env)]
+    /// Database URL for app operations
+    #[arg(long, global = true, env = "DATABASE_URL")]
+    pub database_url: Option<String>,
+
+    /// Root database URL for admin operations (create-db, drop-db, set-permissions).
+    /// Falls back to --database-url if not specified.
+    #[arg(long, global = true, env = "ROOT_DATABASE_URL")]
+    pub root_database_url: Option<String>,
+
+    /// Environment for seed filtering: dev, prod, staging, etc.
+    #[arg(long, global = true, env = "SQLER_ENV", default_value = "dev")]
+    pub env: String,
+
+    /// Path to SQL files directory
+    #[arg(long, global = true, env = "SQLER_DIR")]
     pub sql_dir: Option<PathBuf>,
 
     /// Enable verbose logging

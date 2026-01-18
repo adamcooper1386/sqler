@@ -45,10 +45,10 @@ src/
 ### Connection Management (`connection.rs`)
 
 Two connection types:
-1. **App Connection** - Uses `get_db_url()`, connects as application user
-2. **Root Connection** - Uses `get_root_db_url()`, connects as admin for DDL
+1. **App Connection** - Uses `DATABASE_URL` (via CLI or env var), connects as application user
+2. **Root Connection** - Uses `ROOT_DATABASE_URL` (falls back to `DATABASE_URL`), connects as admin for DDL
 
-Connection pooling via `PgPoolOptions` with configurable max connections.
+Connection URLs are passed from CLI/env to operations via `main.rs`. Connection pooling via `PgPoolOptions` with configurable max connections.
 
 **Security:** Passwords are masked in all log output via `mask_password()`.
 

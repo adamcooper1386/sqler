@@ -6,7 +6,7 @@ use anyhow::Result;
 use sqlx::Row;
 use tracing::info;
 
-use crate::connection::{get_db_url, get_root_db_url, new_db_pool};
+use crate::connection::{log_env_diagnostics, new_db_pool};
 use crate::file_utils::get_sql_dir;
 use crate::operations::common::execute_sql_file;
 
@@ -15,7 +15,7 @@ const SQL_DROP_DB_FILE_NAME: &str = "00-drop-db.sql";
 const SQL_DROP_ALL_FILE_NAME: &str = "00-drop-all.sql";
 
 /// Create the database and user
-pub async fn create_db() -> Result<()> {
+pub async fn create_db(root_db_url: &str) -> Result<()> {
     info!("Creating database and user...");
 
     let sql_dir = get_sql_dir()?;
@@ -30,10 +30,10 @@ pub async fn create_db() -> Result<()> {
     }
 
     tracing::debug!("Getting root database connection for creation...");
-    let root_db = match new_db_pool(&get_root_db_url(), 5).await {
+    let root_db = match new_db_pool(root_db_url, 5).await {
         Ok(pool) => pool,
         Err(e) => {
-            crate::connection::log_env_diagnostics();
+            log_env_diagnostics();
             return Err(anyhow::anyhow!(
                 "Failed to connect to root database for creation: {}",
                 e
@@ -47,7 +47,7 @@ pub async fn create_db() -> Result<()> {
 }
 
 /// Drop the database and user
-pub async fn drop_db() -> Result<()> {
+pub async fn drop_db(root_db_url: &str) -> Result<()> {
     info!("Dropping database and user...");
 
     let sql_dir = get_sql_dir()?;
@@ -62,10 +62,10 @@ pub async fn drop_db() -> Result<()> {
     }
 
     tracing::debug!("Getting root database connection for dropping...");
-    let root_db = match new_db_pool(&get_root_db_url(), 5).await {
+    let root_db = match new_db_pool(root_db_url, 5).await {
         Ok(pool) => pool,
         Err(e) => {
-            crate::connection::log_env_diagnostics();
+            log_env_diagnostics();
             return Err(anyhow::anyhow!(
                 "Failed to connect to root database for dropping: {}",
                 e
@@ -79,25 +79,22 @@ pub async fn drop_db() -> Result<()> {
 }
 
 /// Drop and recreate the database
-pub async fn recreate_db() -> Result<()> {
+pub async fn recreate_db(root_db_url: &str) -> Result<()> {
     info!("Recreating database...");
 
     // First drop (ignore errors if database doesn't exist)
-    let _ = drop_db().await;
+    let _ = drop_db(root_db_url).await;
 
     // Then create
-    create_db().await?;
+    create_db(root_db_url).await?;
 
     info!("Database recreated successfully");
     Ok(())
 }
 
 /// Clean the database (drop all tables/types/sequences but keep database and user)
-pub async fn clean_db() -> Result<()> {
+pub async fn clean_db(db_url: &str) -> Result<()> {
     info!("Cleaning database (dropping all tables/types/sequences)...");
-
-    // Log connection details immediately for debugging
-    crate::connection::log_env_diagnostics();
 
     let sql_dir = get_sql_dir()?;
     let sql_drop_all_file = sql_dir.join(SQL_DROP_ALL_FILE_NAME);
@@ -111,14 +108,13 @@ pub async fn clean_db() -> Result<()> {
     }
 
     tracing::debug!("Getting application database connection for clean operation...");
-    let db_url = get_db_url();
     tracing::info!(
         "Connecting to database for clean operation: {}",
-        crate::connection::mask_password_public(&db_url)
+        crate::connection::mask_password_public(db_url)
     );
 
     // Extract user and database info from URL for debugging
-    if let Ok(parsed) = url::Url::parse(&db_url) {
+    if let Ok(parsed) = url::Url::parse(db_url) {
         tracing::info!(
             "Connection details - User: {:?}, Host: {:?}, Database: {:?}",
             parsed.username(),
@@ -127,7 +123,7 @@ pub async fn clean_db() -> Result<()> {
         );
     }
 
-    let app_db = match new_db_pool(&db_url, 5).await {
+    let app_db = match new_db_pool(db_url, 5).await {
         Ok(pool) => {
             // Query the database to show actual connected user and database
             match sqlx::query("SELECT current_user, current_database()")
@@ -153,7 +149,7 @@ pub async fn clean_db() -> Result<()> {
             pool
         }
         Err(e) => {
-            crate::connection::log_env_diagnostics();
+            log_env_diagnostics();
             return Err(anyhow::anyhow!(
                 "Failed to connect to application database for clean operation: {}",
                 e
@@ -167,7 +163,7 @@ pub async fn clean_db() -> Result<()> {
 }
 
 /// Set database permissions (grants and ownership)
-pub async fn set_permissions() -> Result<()> {
+pub async fn set_permissions(root_db_url: &str) -> Result<()> {
     info!("Setting database permissions...");
 
     let sql_dir = get_sql_dir()?;
@@ -180,10 +176,10 @@ pub async fn set_permissions() -> Result<()> {
         ));
     }
 
-    let root_db = match new_db_pool(&get_root_db_url(), 5).await {
+    let root_db = match new_db_pool(root_db_url, 5).await {
         Ok(pool) => pool,
         Err(e) => {
-            crate::connection::log_env_diagnostics();
+            log_env_diagnostics();
             return Err(anyhow::anyhow!(
                 "Failed to connect to root database for permissions: {}",
                 e
