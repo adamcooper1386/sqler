@@ -39,16 +39,29 @@ pub enum Commands {
     #[command(name = "clean-db")]
     CleanDb,
 
-    /// Run migrations (all or specific file)
+    /// Run pending migrations from sql/migrations/
+    ///
+    /// Migrations are tracked in the `_sqler_migrations` table. Each migration is
+    /// recorded with its filename and SHA-256 checksum. Already-applied migrations
+    /// are skipped, making this command safe to run multiple times (idempotent).
+    ///
+    /// If a migration file has changed since it was applied, a warning is shown.
+    /// Use --force with a pattern to re-run a specific migration.
+    #[command(long_about = "Run pending migrations from sql/migrations/\n\n\
+        Migrations are tracked in the `_sqler_migrations` table. Each migration is \
+        recorded with its filename and SHA-256 checksum. Already-applied migrations \
+        are skipped, making this command safe to run multiple times (idempotent).\n\n\
+        If a migration file has changed since it was applied, a warning is shown. \
+        Use --force with a pattern to re-run a specific migration.")]
     Migrate {
-        /// Optional migration file name or pattern (e.g., "01" or "01-create-schema")
+        /// Migration file name or pattern (e.g., "01" or "01-create-schema")
         filename: Option<String>,
 
-        /// Force re-run of a migration even if already applied (requires a pattern)
+        /// Re-run a migration even if already applied (updates checksum). Requires a pattern
         #[arg(long, short = 'f')]
         force: bool,
 
-        /// Show migration status without running any migrations
+        /// Show migration status (pending/applied/modified) without running
         #[arg(long)]
         status: bool,
     },
