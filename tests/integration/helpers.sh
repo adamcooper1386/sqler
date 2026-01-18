@@ -147,6 +147,19 @@ assert_migration_tracked() {
     fi
 }
 
+# Assert migration is not tracked (for rollback tests)
+assert_migration_not_tracked() {
+    local filename=$1
+    local result=$(psql_query "SELECT COUNT(*) FROM _sqler_migrations WHERE filename = '$filename';")
+    if [ "$result" = "0" ]; then
+        pass "Migration '$filename' is not tracked (as expected)"
+        return 0
+    else
+        fail "Migration '$filename' is still tracked (should not be)"
+        return 1
+    fi
+}
+
 # Assert migration count
 assert_migration_count() {
     local expected=$1

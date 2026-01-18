@@ -8,12 +8,15 @@ use std::path::{Path, PathBuf};
 use tracing::{debug, info, warn};
 
 use crate::connection::{log_env_diagnostics, new_db_pool, Db};
-use crate::file_utils::{find_sql_file_recursive, get_sql_dir, list_sql_files_recursive};
+use crate::file_utils::{
+    find_down_migration, find_sql_file_recursive, get_migration_base_name, get_sql_dir,
+    list_sql_files_recursive,
+};
 use crate::operations::common::{execute_sql_file, preview_sql_file};
 use crate::operations::tracking::{
-    calculate_checksum, ensure_tracking_table, get_applied_migrations, get_migration_status,
-    get_relative_migration_path, record_migration, update_migration_checksum, MigrationRecord,
-    MigrationStatus,
+    calculate_checksum, delete_migration_record, ensure_tracking_table, get_applied_migrations,
+    get_applied_migrations_ordered, get_migration_status, get_relative_migration_path,
+    record_migration, update_migration_checksum, MigrationRecord, MigrationStatus,
 };
 
 /// Run migrations (all or specific file) with tracking support
@@ -189,32 +192,47 @@ async fn show_migration_status(db: &Db, migrations_dir: &Path) -> Result<()> {
         .collect();
 
     println!("Migration Status:");
-    println!("{:-<60}", "");
+    println!("{:-<72}", "");
 
     let mut pending_count = 0;
     let mut applied_count = 0;
     let mut modified_count = 0;
+    let mut with_rollback_count = 0;
 
     for file in &files {
         let relative_path = get_relative_migration_path(migrations_dir, file);
         let checksum = calculate_checksum(file)?;
+        let has_down = find_down_migration(file).is_some();
+        let rollback_indicator = if has_down {
+            with_rollback_count += 1;
+            "[down: yes]"
+        } else {
+            "[down: no] "
+        };
 
         match applied_map.get(&relative_path) {
             Some(record) => {
                 if record.checksum == checksum {
                     println!(
-                        "  [applied]  {:40} ({})",
+                        "  [applied]  {:36} ({}) {}",
                         relative_path,
-                        record.applied_at.format("%Y-%m-%d %H:%M:%S")
+                        record.applied_at.format("%Y-%m-%d %H:%M"),
+                        rollback_indicator
                     );
                     applied_count += 1;
                 } else {
-                    println!("  [modified] {:40} (checksum mismatch)", relative_path);
+                    println!(
+                        "  [modified] {:36} (checksum mismatch)   {}",
+                        relative_path, rollback_indicator
+                    );
                     modified_count += 1;
                 }
             }
             None => {
-                println!("  [pending]  {}", relative_path);
+                println!(
+                    "  [pending]  {:36}                    {}",
+                    relative_path, rollback_indicator
+                );
                 pending_count += 1;
             }
         }
@@ -227,20 +245,222 @@ async fn show_migration_status(db: &Db, migrations_dir: &Path) -> Result<()> {
             .any(|f| get_relative_migration_path(migrations_dir, f) == *filename);
         if !file_exists {
             println!(
-                "  [missing]  {:40} (file deleted, was applied {})",
+                "  [missing]  {:36} (was applied {})      [down: ?]",
                 filename,
-                record.applied_at.format("%Y-%m-%d %H:%M:%S")
+                record.applied_at.format("%Y-%m-%d %H:%M")
             );
         }
     }
 
-    println!("{:-<60}", "");
+    println!("{:-<72}", "");
     println!(
-        "Summary: {} pending, {} applied, {} modified",
-        pending_count, applied_count, modified_count
+        "Summary: {} pending, {} applied, {} modified | {} with rollback",
+        pending_count, applied_count, modified_count, with_rollback_count
     );
 
     Ok(())
+}
+
+/// Roll back applied migrations
+///
+/// Rolls back migrations in reverse order of application (most recent first).
+/// Each rolled-back migration has its tracking record deleted, making it "pending" again.
+pub async fn migrate_down(
+    db_url: &str,
+    count: Option<usize>,
+    to_pattern: Option<String>,
+    dry_run: bool,
+    verbose: bool,
+) -> Result<()> {
+    let sql_dir = get_sql_dir()?;
+    let migrations_dir = sql_dir.join("migrations");
+
+    if !migrations_dir.exists() {
+        return Err(anyhow::anyhow!(
+            "Migrations directory not found: {}",
+            migrations_dir.display()
+        ));
+    }
+
+    let db = match new_db_pool(db_url, 5).await {
+        Ok(pool) => pool,
+        Err(e) => {
+            log_env_diagnostics();
+            return Err(anyhow::anyhow!(
+                "Failed to connect to database for rollback: {}",
+                e
+            ));
+        }
+    };
+
+    // Ensure tracking table exists
+    ensure_tracking_table(&db).await?;
+
+    // Get applied migrations in reverse order (most recent first)
+    let applied = get_applied_migrations_ordered(&db).await?;
+
+    if applied.is_empty() {
+        return Err(anyhow::anyhow!("No migrations to roll back"));
+    }
+
+    // Determine which migrations to roll back
+    let migrations_to_rollback: Vec<&MigrationRecord> = if let Some(ref pattern) = to_pattern {
+        // Roll back to specific migration (exclusive)
+        let target_idx = find_migration_by_pattern(&applied, pattern)?;
+        // Roll back all migrations before the target (indexes 0 to target_idx-1)
+        if target_idx == 0 {
+            return Err(anyhow::anyhow!(
+                "Migration '{}' is the most recently applied - nothing to roll back",
+                applied[0].filename
+            ));
+        }
+        applied[..target_idx].iter().collect()
+    } else {
+        // Roll back N migrations (default: 1)
+        let n = count.unwrap_or(1);
+        if n > applied.len() {
+            return Err(anyhow::anyhow!(
+                "Cannot roll back {} migrations, only {} are applied",
+                n,
+                applied.len()
+            ));
+        }
+        applied[..n].iter().collect()
+    };
+
+    if migrations_to_rollback.is_empty() {
+        info!("No migrations to roll back");
+        return Ok(());
+    }
+
+    if dry_run {
+        info!(
+            "[DRY-RUN] Would roll back {} migration{}:",
+            migrations_to_rollback.len(),
+            if migrations_to_rollback.len() == 1 {
+                ""
+            } else {
+                "s"
+            }
+        );
+    }
+
+    let mut rolled_back_count = 0;
+
+    for (idx, record) in migrations_to_rollback.iter().enumerate() {
+        // Find the up migration file to locate the down file
+        let up_file = find_up_migration_file(&migrations_dir, &record.filename)?;
+        let down_file = find_down_migration(&up_file);
+
+        match down_file {
+            Some(down_path) => {
+                if dry_run {
+                    let down_relative = get_relative_migration_path(&migrations_dir, &down_path);
+                    info!(
+                        "  {}. {} (down file: {})",
+                        idx + 1,
+                        record.filename,
+                        down_relative
+                    );
+                    if verbose {
+                        preview_sql_file(&down_path, verbose)?;
+                    }
+                } else {
+                    info!("Rolling back: {}", record.filename);
+                    execute_sql_file(&db, &down_path).await?;
+                    delete_migration_record(&db, &record.filename).await?;
+                    debug!("Successfully rolled back: {}", record.filename);
+                    rolled_back_count += 1;
+                }
+            }
+            None => {
+                return Err(anyhow::anyhow!(
+                    "Migration '{}' has no rollback file. Expected: {}.down.sql",
+                    record.filename,
+                    get_migration_base_name(&up_file)
+                ));
+            }
+        }
+    }
+
+    if !dry_run && rolled_back_count > 0 {
+        info!(
+            "Rolled back {} migration{}",
+            rolled_back_count,
+            if rolled_back_count == 1 { "" } else { "s" }
+        );
+    }
+
+    Ok(())
+}
+
+/// Find a migration in the applied list by pattern
+fn find_migration_by_pattern(applied: &[MigrationRecord], pattern: &str) -> Result<usize> {
+    // Try exact filename match first
+    if let Some(idx) = applied.iter().position(|r| r.filename == pattern) {
+        return Ok(idx);
+    }
+
+    // Try matching by base name or prefix
+    let matches: Vec<(usize, &MigrationRecord)> = applied
+        .iter()
+        .enumerate()
+        .filter(|(_, r)| {
+            let base = get_migration_base_name(Path::new(&r.filename));
+            r.filename.starts_with(pattern)
+                || base.starts_with(pattern)
+                || r.filename.contains(&format!("-{}", pattern))
+                || r.filename.contains(&format!("/{}", pattern))
+        })
+        .collect();
+
+    match matches.len() {
+        0 => Err(anyhow::anyhow!(
+            "No applied migration matches pattern '{}'",
+            pattern
+        )),
+        1 => Ok(matches[0].0),
+        _ => {
+            let names: Vec<&str> = matches.iter().map(|(_, r)| r.filename.as_str()).collect();
+            Err(anyhow::anyhow!(
+                "Multiple applied migrations match pattern '{}': {}",
+                pattern,
+                names.join(", ")
+            ))
+        }
+    }
+}
+
+/// Find the up migration file on disk given a tracked filename
+fn find_up_migration_file(migrations_dir: &Path, tracked_filename: &str) -> Result<PathBuf> {
+    // The tracked filename is relative to migrations_dir
+    let direct_path = migrations_dir.join(tracked_filename);
+    if direct_path.exists() {
+        return Ok(direct_path);
+    }
+
+    // Try with .up.sql extension if the tracked name doesn't have it
+    // (for migrations tracked as "01-users.sql" that might now be "01-users.up.sql")
+    let base_name = get_migration_base_name(Path::new(tracked_filename));
+    let parent = Path::new(tracked_filename)
+        .parent()
+        .unwrap_or(Path::new(""));
+    let up_path = migrations_dir.join(parent).join(format!("{}.up.sql", base_name));
+    if up_path.exists() {
+        return Ok(up_path);
+    }
+
+    // Try plain .sql if tracked with .up.sql
+    let plain_path = migrations_dir.join(parent).join(format!("{}.sql", base_name));
+    if plain_path.exists() {
+        return Ok(plain_path);
+    }
+
+    Err(anyhow::anyhow!(
+        "Cannot find migration file for '{}'. Expected at: {}",
+        tracked_filename,
+        direct_path.display()
+    ))
 }
 
 #[cfg(test)]

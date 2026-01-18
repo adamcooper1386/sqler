@@ -24,6 +24,9 @@ sqler is a Rust CLI tool for managing PostgreSQL (and eventually SQLite) databas
 | `migrate <pattern>` | Run specific pending migration by number or name |
 | `migrate --status` | Show migration status without running |
 | `migrate --force <pattern>` | Re-run a specific migration (even if already applied) |
+| `migrate down` | Roll back the most recently applied migration |
+| `migrate down <n>` | Roll back the n most recent migrations |
+| `migrate down --to <pattern>` | Roll back to a specific migration (exclusive) |
 
 **Features:**
 - **Migration Tracking**: Tracks applied migrations in `_sqler_migrations` table
@@ -34,6 +37,13 @@ sqler is a Rust CLI tool for managing PostgreSQL (and eventually SQLite) databas
 - Pattern matching: `01`, `01-create`, `create-schema.sql` all work
 - Alphabetical ordering ensures consistent execution
 - Skips `old/`, `backup/`, `archive/` directories
+
+**Rollback Support:**
+- Convention: `.down.sql` files alongside migrations (e.g., `01-users.down.sql`)
+- Supports both `.up.sql`/`.down.sql` pairs and plain `.sql` with optional `.down.sql`
+- `migrate --status` shows rollback availability for each migration
+- Rolled-back migrations are removed from tracking (become "pending" again)
+- `--dry-run` shows which migrations would be rolled back
 
 ### Seeding System
 
@@ -89,30 +99,24 @@ The `--dry-run` flag allows previewing operations without executing them:
 
 ## Planned Features
 
-### P1: High Priority
-
-1. **SQLite Support**
-   - Add SQLite feature flag to sqlx dependency
-   - Detect database type from connection string
-   - Handle SQLite-specific syntax differences
-   - Single-file database support (no create-db/drop-db needed)
-
-2. **Rollback Support**
-   - Convention: `migrations/01-create-users.up.sql` + `01-create-users.down.sql`
-   - `migrate down` runs most recent down migration
-   - `migrate down <n>` rolls back n migrations
-   - `migrate down --to <pattern>` rolls back to specific point
-
 ### P2: Nice to Have
 
-3. **Init Command**
+1. **Init Command**
    - `sqler init` scaffolds directory structure
    - Creates `sql/migrations/`, `sql/seeds/`
    - Generates template `00-create-db.sql`, `00-drop-db.sql`
 
-4. **Transaction Wrapping**
+2. **Transaction Wrapping**
    - `migrate --transaction` wraps all migrations in single transaction
    - Automatic rollback on failure
+
+### Deprioritized
+
+3. **SQLite Support** (no current use case)
+   - Add SQLite feature flag to sqlx dependency
+   - Detect database type from connection string
+   - Handle SQLite-specific syntax differences
+   - Single-file database support (no create-db/drop-db needed)
 
 ## Non-Goals
 
@@ -132,10 +136,13 @@ project/
 │   ├── 00-drop-all.sql       # Clean tables/types (app connection)
 │   ├── permissions.sql       # Grants and ownership
 │   ├── migrations/
-│   │   ├── 01-create-schema.sql
+│   │   ├── 01-create-schema.sql       # Forward migration
+│   │   ├── 01-create-schema.down.sql  # Rollback (optional)
 │   │   ├── 02-add-users.sql
+│   │   ├── 02-add-users.down.sql
 │   │   └── features/
-│   │       └── 03-add-billing.sql
+│   │       ├── 03-add-billing.sql
+│   │       └── 03-add-billing.down.sql
 │   └── seeds/
 │       ├── 01-base-data.sql      # Always runs
 │       ├── 02-sample-dev.sql     # Only in dev

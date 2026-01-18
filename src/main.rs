@@ -8,9 +8,10 @@ use clap::Parser;
 use tracing_subscriber::EnvFilter;
 
 use sqler::operations::{
-    clean_db, create_db, drop_db, migrate, query, query_file, recreate_db, seed, set_permissions,
+    clean_db, create_db, drop_db, migrate, migrate_down, query, query_file, recreate_db, seed,
+    set_permissions,
 };
-use sqler::{log_env_diagnostics, Cli, Commands};
+use sqler::{log_env_diagnostics, Cli, Commands, MigrateCommand};
 
 #[tokio::main]
 async fn main() -> Result<()> {
@@ -62,11 +63,23 @@ async fn main() -> Result<()> {
         Commands::DropDb => drop_db(&get_root_url()?, dry_run, verbose).await?,
         Commands::RecreateDb => recreate_db(&get_root_url()?, dry_run, verbose).await?,
         Commands::CleanDb => clean_db(&get_db_url()?, dry_run, verbose).await?,
-        Commands::Migrate {
-            filename,
-            force,
-            status,
-        } => migrate(&get_db_url()?, filename, force, status, dry_run, verbose).await?,
+        Commands::Migrate(args) => {
+            // Check if this is a "migrate down" subcommand
+            if let Some(MigrateCommand::Down { count, to }) = args.command {
+                migrate_down(&get_db_url()?, count, to, dry_run, verbose).await?
+            } else {
+                // Regular migrate (forward)
+                migrate(
+                    &get_db_url()?,
+                    args.pattern,
+                    args.force,
+                    args.status,
+                    dry_run,
+                    verbose,
+                )
+                .await?
+            }
+        }
         Commands::Seed { filename } => seed(&get_db_url()?, &cli.env, filename, dry_run, verbose).await?,
         Commands::SetPermissions => set_permissions(&get_root_url()?, dry_run, verbose).await?,
         Commands::Query { sql } => query(&get_db_url()?, sql, dry_run, verbose).await?,

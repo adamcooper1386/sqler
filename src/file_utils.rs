@@ -110,23 +110,30 @@ pub fn should_include_seed_file(filename: &str, env_filter: Option<&str>) -> boo
     }
 }
 
-/// Find SQL file by pattern in a directory
+/// Find SQL file by pattern in a directory (excludes .down.sql rollback files)
 /// Pattern can be:
 /// - Exact filename: "01-create-schema.sql"
 /// - Number prefix: "01" (matches "01-create-schema.sql")
 /// - Name without extension: "create-schema" (matches "01-create-schema.sql")
 pub fn find_sql_file_by_pattern(dir: &Path, pattern: &str) -> Result<PathBuf> {
-    // If pattern is already a valid file, return it
-    if pattern.ends_with(".sql") {
+    // If pattern is already a valid file and not a down migration, return it
+    if pattern.ends_with(".sql") && !pattern.ends_with(".down.sql") {
         let path = dir.join(pattern);
         if path.exists() {
             return Ok(path);
         }
     }
 
-    // Try pattern with .sql extension
+    // Try pattern with .sql extension (not .down.sql)
     let with_extension = format!("{}.sql", pattern);
     let path = dir.join(&with_extension);
+    if path.exists() && !is_down_migration(&path) {
+        return Ok(path);
+    }
+
+    // Try pattern with .up.sql extension
+    let with_up_extension = format!("{}.up.sql", pattern);
+    let path = dir.join(&with_up_extension);
     if path.exists() {
         return Ok(path);
     }
@@ -144,12 +151,19 @@ pub fn find_sql_file_by_pattern(dir: &Path, pattern: &str) -> Result<PathBuf> {
             continue;
         }
 
+        // Skip .down.sql files (rollback migrations)
+        if file_name.ends_with(".down.sql") {
+            continue;
+        }
+
         // Check various matching patterns
         if file_name == pattern
             || file_name == with_extension
+            || file_name == with_up_extension
             || file_name.starts_with(&format!("{}-", pattern))
             || file_name.starts_with(&format!("{}.", pattern))
             || file_name.contains(&format!("-{}.sql", pattern))
+            || file_name.contains(&format!("-{}.up.sql", pattern))
             || file_name.contains(&format!("-{}-", pattern))
         {
             candidates.push((file_name.to_string(), entry.path()));
@@ -165,7 +179,13 @@ pub fn find_sql_file_by_pattern(dir: &Path, pattern: &str) -> Result<PathBuf> {
         1 => Ok(candidates[0].1.clone()),
         _ => {
             // Multiple matches, try to find the best one
-            // Prefer exact matches after number prefix
+            // Prefer exact matches after number prefix, and prefer .sql over .up.sql
+            for (name, path) in &candidates {
+                if name.starts_with(&format!("{}-", pattern)) && !name.ends_with(".up.sql") {
+                    return Ok(path.clone());
+                }
+            }
+            // Then try .up.sql
             for (name, path) in &candidates {
                 if name.starts_with(&format!("{}-", pattern)) {
                     return Ok(path.clone());
@@ -207,7 +227,19 @@ pub fn list_sql_files(dir: &Path, env_filter: Option<&str>) -> Result<Vec<PathBu
 }
 
 /// Recursively collect all SQL files from a directory and its subdirectories
+///
+/// By default, excludes `.down.sql` files (rollback migrations).
+/// Use `list_sql_files_recursive_include_down` if you need down migrations.
 pub fn list_sql_files_recursive(dir: &Path, env_filter: Option<&str>) -> Result<Vec<PathBuf>> {
+    list_sql_files_recursive_filtered(dir, env_filter, true)
+}
+
+/// Recursively collect SQL files with control over down migration filtering
+fn list_sql_files_recursive_filtered(
+    dir: &Path,
+    env_filter: Option<&str>,
+    exclude_down: bool,
+) -> Result<Vec<PathBuf>> {
     let mut files = Vec::new();
 
     if !dir.exists() {
@@ -228,8 +260,13 @@ pub fn list_sql_files_recursive(dir: &Path, env_filter: Option<&str>) -> Result<
             }
 
             // Recursively collect from subdirectories
-            files.extend(list_sql_files_recursive(&path, env_filter)?);
+            files.extend(list_sql_files_recursive_filtered(&path, env_filter, exclude_down)?);
         } else if path.extension().and_then(|s| s.to_str()) == Some("sql") {
+            // Skip .down.sql files if filtering is enabled
+            if exclude_down && is_down_migration(&path) {
+                continue;
+            }
+
             let file_name = path.file_name().and_then(|s| s.to_str()).unwrap_or("");
 
             if env_filter.is_none() || should_include_seed_file(file_name, env_filter) {
@@ -243,6 +280,59 @@ pub fn list_sql_files_recursive(dir: &Path, env_filter: Option<&str>) -> Result<
     // then by file name within each subdirectory
     files.sort();
     Ok(files)
+}
+
+/// Check if a file is a down migration (ends with .down.sql)
+pub fn is_down_migration(path: &Path) -> bool {
+    path.to_string_lossy().ends_with(".down.sql")
+}
+
+/// Check if a file is an up migration (ends with .up.sql or .sql but not .down.sql)
+pub fn is_up_migration(path: &Path) -> bool {
+    let path_str = path.to_string_lossy();
+    path_str.ends_with(".sql") && !path_str.ends_with(".down.sql")
+}
+
+/// Get the base name of a migration (without .up.sql, .down.sql, or .sql suffix)
+///
+/// Examples:
+/// - "01-create-users.up.sql" -> "01-create-users"
+/// - "01-create-users.down.sql" -> "01-create-users"
+/// - "01-create-users.sql" -> "01-create-users"
+pub fn get_migration_base_name(path: &Path) -> String {
+    let filename = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("");
+
+    if filename.ends_with(".up.sql") {
+        filename.trim_end_matches(".up.sql").to_string()
+    } else if filename.ends_with(".down.sql") {
+        filename.trim_end_matches(".down.sql").to_string()
+    } else if filename.ends_with(".sql") {
+        filename.trim_end_matches(".sql").to_string()
+    } else {
+        filename.to_string()
+    }
+}
+
+/// Given an up migration path, find the corresponding down migration file
+///
+/// For "01-create-users.up.sql", looks for "01-create-users.down.sql" in the same directory.
+/// For "01-create-users.sql", also looks for "01-create-users.down.sql" in the same directory.
+///
+/// Returns None if no down file exists.
+pub fn find_down_migration(up_path: &Path) -> Option<PathBuf> {
+    let parent = up_path.parent()?;
+    let base_name = get_migration_base_name(up_path);
+    let down_filename = format!("{}.down.sql", base_name);
+    let down_path = parent.join(&down_filename);
+
+    if down_path.exists() {
+        Some(down_path)
+    } else {
+        None
+    }
 }
 
 /// Recursively search for a SQL file matching the pattern
@@ -643,4 +733,150 @@ mod tests {
     // 1. Running each test in a separate process
     // 2. Refactoring to use dependency injection
     // 3. Using a test-specific reset mechanism
+
+    // ==================== Rollback support tests ====================
+
+    #[test]
+    fn test_is_down_migration() {
+        assert!(is_down_migration(Path::new("01-users.down.sql")));
+        assert!(is_down_migration(Path::new("/path/to/01-users.down.sql")));
+        assert!(is_down_migration(Path::new("features/02-billing.down.sql")));
+
+        assert!(!is_down_migration(Path::new("01-users.sql")));
+        assert!(!is_down_migration(Path::new("01-users.up.sql")));
+        assert!(!is_down_migration(Path::new("down.sql"))); // not a .down.sql pattern
+    }
+
+    #[test]
+    fn test_is_up_migration() {
+        assert!(is_up_migration(Path::new("01-users.sql")));
+        assert!(is_up_migration(Path::new("01-users.up.sql")));
+        assert!(is_up_migration(Path::new("/path/to/migrations/01-users.sql")));
+
+        assert!(!is_up_migration(Path::new("01-users.down.sql")));
+        assert!(!is_up_migration(Path::new("01-users.txt")));
+    }
+
+    #[test]
+    fn test_get_migration_base_name() {
+        assert_eq!(
+            get_migration_base_name(Path::new("01-create-users.up.sql")),
+            "01-create-users"
+        );
+        assert_eq!(
+            get_migration_base_name(Path::new("01-create-users.down.sql")),
+            "01-create-users"
+        );
+        assert_eq!(
+            get_migration_base_name(Path::new("01-create-users.sql")),
+            "01-create-users"
+        );
+        assert_eq!(
+            get_migration_base_name(Path::new("/path/to/02-add-posts.up.sql")),
+            "02-add-posts"
+        );
+        assert_eq!(
+            get_migration_base_name(Path::new("no-extension")),
+            "no-extension"
+        );
+    }
+
+    #[test]
+    fn test_find_down_migration_exists() -> Result<()> {
+        let temp_dir = TempDir::new()?;
+        let dir = temp_dir.path();
+
+        // Create up and down migration pair
+        fs::write(dir.join("01-users.up.sql"), "CREATE TABLE users;")?;
+        fs::write(dir.join("01-users.down.sql"), "DROP TABLE users;")?;
+
+        let up_path = dir.join("01-users.up.sql");
+        let down = find_down_migration(&up_path);
+
+        assert!(down.is_some());
+        assert!(down.unwrap().ends_with("01-users.down.sql"));
+
+        Ok(())
+    }
+
+    #[test]
+    fn test_find_down_migration_for_plain_sql() -> Result<()> {
+        let temp_dir = TempDir::new()?;
+        let dir = temp_dir.path();
+
+        // Create plain .sql with corresponding .down.sql
+        fs::write(dir.join("01-users.sql"), "CREATE TABLE users;")?;
+        fs::write(dir.join("01-users.down.sql"), "DROP TABLE users;")?;
+
+        let up_path = dir.join("01-users.sql");
+        let down = find_down_migration(&up_path);
+
+        assert!(down.is_some());
+        assert!(down.unwrap().ends_with("01-users.down.sql"));
+
+        Ok(())
+    }
+
+    #[test]
+    fn test_find_down_migration_not_exists() -> Result<()> {
+        let temp_dir = TempDir::new()?;
+        let dir = temp_dir.path();
+
+        // Create only up migration, no down
+        fs::write(dir.join("01-users.up.sql"), "CREATE TABLE users;")?;
+
+        let up_path = dir.join("01-users.up.sql");
+        let down = find_down_migration(&up_path);
+
+        assert!(down.is_none());
+
+        Ok(())
+    }
+
+    #[test]
+    fn test_find_down_migration_in_subdirectory() -> Result<()> {
+        let temp_dir = TempDir::new()?;
+        let dir = temp_dir.path();
+
+        fs::create_dir_all(dir.join("features"))?;
+        fs::write(dir.join("features/02-billing.up.sql"), "CREATE TABLE billing;")?;
+        fs::write(dir.join("features/02-billing.down.sql"), "DROP TABLE billing;")?;
+
+        let up_path = dir.join("features/02-billing.up.sql");
+        let down = find_down_migration(&up_path);
+
+        assert!(down.is_some());
+        assert!(down.unwrap().ends_with("02-billing.down.sql"));
+
+        Ok(())
+    }
+
+    #[test]
+    fn test_list_sql_files_recursive_excludes_down_migrations() -> Result<()> {
+        let temp_dir = TempDir::new()?;
+        let dir = temp_dir.path();
+
+        // Create mixed migration files
+        fs::write(dir.join("01-users.up.sql"), "")?;
+        fs::write(dir.join("01-users.down.sql"), "")?;
+        fs::write(dir.join("02-posts.sql"), "")?;
+        fs::write(dir.join("02-posts.down.sql"), "")?;
+
+        let files = list_sql_files_recursive(dir, None)?;
+
+        // Should only include up migrations, not down migrations
+        assert_eq!(files.len(), 2);
+
+        let filenames: Vec<&str> = files
+            .iter()
+            .filter_map(|p| p.file_name().and_then(|n| n.to_str()))
+            .collect();
+
+        assert!(filenames.contains(&"01-users.up.sql"));
+        assert!(filenames.contains(&"02-posts.sql"));
+        assert!(!filenames.contains(&"01-users.down.sql"));
+        assert!(!filenames.contains(&"02-posts.down.sql"));
+
+        Ok(())
+    }
 }

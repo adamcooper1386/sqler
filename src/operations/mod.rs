@@ -12,6 +12,6 @@ pub mod tracking;
 
 // Re-export commonly used functions
 pub use database::{clean_db, create_db, drop_db, recreate_db, set_permissions};
-pub use migration::migrate;
+pub use migration::{migrate, migrate_down};
 pub use query::{query, query_file};
 pub use seed::seed;

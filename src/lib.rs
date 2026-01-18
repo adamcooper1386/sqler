@@ -10,6 +10,6 @@ pub mod operations;
 pub mod parser;
 
 // Re-export commonly used types and functions
-pub use cli::{Cli, Commands};
+pub use cli::{Cli, Commands, MigrateCommand};
 pub use connection::{log_env_diagnostics, new_db_pool, Db};
 pub use parser::split_sql_statements;

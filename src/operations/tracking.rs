@@ -119,6 +119,46 @@ pub async fn update_migration_checksum(db: &Db, filename: &str, checksum: &str) 
     Ok(())
 }
 
+/// Delete a migration record (used during rollback)
+pub async fn delete_migration_record(db: &Db, filename: &str) -> Result<()> {
+    let result = sqlx::query("DELETE FROM _sqler_migrations WHERE filename = $1")
+        .bind(filename)
+        .execute(db)
+        .await
+        .with_context(|| format!("Failed to delete migration record for {}", filename))?;
+
+    if result.rows_affected() == 0 {
+        return Err(anyhow::anyhow!(
+            "Migration '{}' was not found in tracking table",
+            filename
+        ));
+    }
+
+    Ok(())
+}
+
+/// Get applied migrations ordered by applied_at DESC (most recent first)
+///
+/// Used for rollback operations to determine which migrations to undo.
+pub async fn get_applied_migrations_ordered(db: &Db) -> Result<Vec<MigrationRecord>> {
+    let rows = sqlx::query_as::<_, (i32, String, String, DateTime<Utc>)>(
+        "SELECT id, filename, checksum, applied_at FROM _sqler_migrations ORDER BY applied_at DESC, id DESC",
+    )
+    .fetch_all(db)
+    .await
+    .context("Failed to fetch applied migrations")?;
+
+    Ok(rows
+        .into_iter()
+        .map(|(id, filename, checksum, applied_at)| MigrationRecord {
+            id,
+            filename,
+            checksum,
+            applied_at,
+        })
+        .collect())
+}
+
 /// Calculate SHA-256 checksum of a file
 pub fn calculate_checksum(file_path: &Path) -> Result<String> {
     use sha2::{Digest, Sha256};

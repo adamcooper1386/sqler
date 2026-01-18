@@ -94,21 +94,27 @@ This is critical for PostgreSQL function definitions which contain semicolons in
 
 **Migrations (`migration.rs`):**
 - Discovers files recursively in `migrations/` directory
+- Automatically excludes `.down.sql` files from forward migration
 - Skips `old/`, `backup/`, `archive/` subdirectories
 - Executes in alphabetical order (path-based sorting)
 - Uses app connection
 - **Tracks applied migrations** via `_sqler_migrations` table
 - Skips already-applied migrations (idempotent execution)
 - Detects modified migrations via SHA-256 checksum comparison
-- `--status` flag shows migration state without executing
+- `--status` flag shows migration state and rollback availability
 - `--force` flag re-runs specific migration and updates checksum
+- **Rollback support** via `migrate down` command:
+  - Looks for `.down.sql` file matching each migration
+  - Rolls back in reverse application order (most recent first)
+  - Deletes tracking record after successful rollback
+  - Supports `migrate down`, `migrate down N`, `migrate down --to <pattern>`
 
 **Migration Tracking (`tracking.rs`):**
 - Manages `_sqler_migrations` table (auto-created on first run)
 - Table schema: `id`, `filename` (unique), `checksum`, `applied_at`
 - `filename` stores relative path from migrations directory
 - `checksum` is SHA-256 hex of raw file bytes
-- Functions: `ensure_tracking_table`, `get_applied_migrations`, `record_migration`, `update_migration_checksum`
+- Functions: `ensure_tracking_table`, `get_applied_migrations`, `get_applied_migrations_ordered`, `record_migration`, `update_migration_checksum`, `delete_migration_record`
 
 **Seeds (`seed.rs`):**
 - Discovers files in `seeds/` directory (non-recursive currently)
@@ -145,11 +151,11 @@ Uses `tracing` with levels:
 - Unit tests in each module using `#[cfg(test)]`
 - `tempfile` crate for filesystem tests
 - `serial_test` for tests that modify environment variables
-- Integration tests would require actual database (not currently implemented)
+- Integration tests in `tests/integration/` against real PostgreSQL
 
 ## Future Architecture Considerations
 
-### SQLite Support
+### SQLite Support (Deprioritized)
 
 Abstract database operations behind trait:
 ```rust
@@ -163,17 +169,3 @@ pub trait Database {
 Detect backend from URL scheme:
 - `postgres://` or `postgresql://` → PostgreSQL
 - `sqlite://` or file path → SQLite
-
-### Rollback Support
-
-File convention:
-- `01-create-users.up.sql` - Forward migration
-- `01-create-users.down.sql` - Rollback migration
-
-New commands:
-- `migrate down` - Run most recent down migration
-- `migrate down --to <pattern>` - Rollback to specific point
-
-Tracking table update:
-- Remove row on rollback
-- Optionally store down migration checksum

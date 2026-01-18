@@ -2,7 +2,7 @@
 //!
 //! This module defines the CLI structure and commands for the SQL tool.
 
-use clap::{Parser, Subcommand};
+use clap::{Args, Parser, Subcommand};
 use std::path::PathBuf;
 
 #[derive(Parser)]
@@ -69,19 +69,9 @@ pub enum Commands {
         recorded with its filename and SHA-256 checksum. Already-applied migrations \
         are skipped, making this command safe to run multiple times (idempotent).\n\n\
         If a migration file has changed since it was applied, a warning is shown. \
-        Use --force with a pattern to re-run a specific migration.")]
-    Migrate {
-        /// Migration file name or pattern (e.g., "01" or "01-create-schema")
-        filename: Option<String>,
-
-        /// Re-run a migration even if already applied (updates checksum). Requires a pattern
-        #[arg(long, short = 'f')]
-        force: bool,
-
-        /// Show migration status (pending/applied/modified) without running
-        #[arg(long)]
-        status: bool,
-    },
+        Use --force with a pattern to re-run a specific migration.\n\n\
+        Use 'migrate down' to roll back migrations.")]
+    Migrate(MigrateArgs),
 
     /// Run seed scripts (all or specific file)
     Seed {
@@ -106,4 +96,48 @@ pub enum Commands {
     /// Set database permissions (grants and ownership)
     #[command(name = "set-permissions")]
     SetPermissions,
+}
+
+/// Arguments for the migrate command
+#[derive(Args)]
+pub struct MigrateArgs {
+    /// Migration file name or pattern (e.g., "01" or "01-create-schema")
+    #[arg(value_name = "PATTERN")]
+    pub pattern: Option<String>,
+
+    /// Re-run a migration even if already applied (updates checksum). Requires a pattern
+    #[arg(long, short = 'f')]
+    pub force: bool,
+
+    /// Show migration status (pending/applied/modified) without running
+    #[arg(long)]
+    pub status: bool,
+
+    #[command(subcommand)]
+    pub command: Option<MigrateCommand>,
+}
+
+/// Subcommands for migration operations
+#[derive(Subcommand)]
+pub enum MigrateCommand {
+    /// Roll back applied migrations
+    ///
+    /// Runs the corresponding .down.sql file for each migration being rolled back.
+    /// Migrations are rolled back in reverse order of application (most recent first).
+    #[command(long_about = "Roll back applied migrations\n\n\
+        Runs the corresponding .down.sql file for each migration being rolled back. \
+        Migrations are rolled back in reverse order of application (most recent first).\n\n\
+        Examples:\n  \
+        sqler migrate down       # Roll back 1 migration\n  \
+        sqler migrate down 3     # Roll back 3 migrations\n  \
+        sqler migrate down --to 02  # Roll back to migration 02 (exclusive)")]
+    Down {
+        /// Number of migrations to roll back (default: 1)
+        #[arg(value_name = "COUNT")]
+        count: Option<usize>,
+
+        /// Roll back to this migration (exclusive - this migration stays applied)
+        #[arg(long, value_name = "PATTERN", conflicts_with = "count")]
+        to: Option<String>,
+    },
 }
