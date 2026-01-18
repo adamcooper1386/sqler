@@ -9,7 +9,7 @@ use tracing::{debug, info, warn};
 
 use crate::connection::{log_env_diagnostics, new_db_pool, Db};
 use crate::file_utils::{find_sql_file_recursive, get_sql_dir, list_sql_files_recursive};
-use crate::operations::common::execute_sql_file;
+use crate::operations::common::{execute_sql_file, preview_sql_file};
 use crate::operations::tracking::{
     calculate_checksum, ensure_tracking_table, get_applied_migrations, get_migration_status,
     get_relative_migration_path, record_migration, update_migration_checksum, MigrationRecord,
@@ -22,6 +22,8 @@ pub async fn migrate(
     filename: Option<String>,
     force: bool,
     status: bool,
+    dry_run: bool,
+    verbose: bool,
 ) -> Result<()> {
     let sql_dir = get_sql_dir()?;
     let migrations_dir = sql_dir.join("migrations");
@@ -33,6 +35,8 @@ pub async fn migrate(
         ));
     }
 
+    // For dry-run, we still need to connect to check migration status
+    // (unless we're just listing files without tracking info)
     let db = match new_db_pool(db_url, 5).await {
         Ok(pool) => pool,
         Err(e) => {
@@ -59,6 +63,13 @@ pub async fn migrate(
         ));
     }
 
+    // Validate --force with --dry-run
+    if force && dry_run {
+        return Err(anyhow::anyhow!(
+            "--force and --dry-run cannot be used together"
+        ));
+    }
+
     let migration_files: Vec<PathBuf> = if let Some(ref pattern) = filename {
         // Run specific migration (now with recursive search)
         debug!("Looking for migration matching pattern: {}", pattern);
@@ -73,7 +84,11 @@ pub async fn migrate(
         }
     } else {
         // Run all migrations (now with recursive search)
-        info!("Checking migrations...");
+        if dry_run {
+            info!("[DRY-RUN] Checking migrations...");
+        } else {
+            info!("Checking migrations...");
+        }
         list_sql_files_recursive(&migrations_dir, None)?
     };
 
@@ -85,6 +100,7 @@ pub async fn migrate(
     let mut applied_count = 0;
     let mut skipped_count = 0;
     let mut modified_count = 0;
+    let mut would_apply_count = 0;
 
     for migration_file in migration_files {
         let relative_path = get_relative_migration_path(&migrations_dir, &migration_file);
@@ -94,11 +110,16 @@ pub async fn migrate(
 
         match migration_status {
             MigrationStatus::Pending => {
-                info!("Running migration: {}", relative_path);
-                execute_sql_file(&db, &migration_file).await?;
-                record_migration(&db, &relative_path, &checksum).await?;
-                debug!("Successfully completed migration: {}", relative_path);
-                applied_count += 1;
+                if dry_run {
+                    preview_sql_file(&migration_file, verbose)?;
+                    would_apply_count += 1;
+                } else {
+                    info!("Running migration: {}", relative_path);
+                    execute_sql_file(&db, &migration_file).await?;
+                    record_migration(&db, &relative_path, &checksum).await?;
+                    debug!("Successfully completed migration: {}", relative_path);
+                    applied_count += 1;
+                }
             }
             MigrationStatus::Applied => {
                 debug!("Skipping already applied: {}", relative_path);
@@ -132,7 +153,19 @@ pub async fn migrate(
     }
 
     // Summary
-    if applied_count > 0 || modified_count > 0 {
+    if dry_run {
+        if would_apply_count > 0 {
+            info!(
+                "[DRY-RUN] Would apply {} migration{}, {} already applied, {} modified",
+                would_apply_count,
+                if would_apply_count == 1 { "" } else { "s" },
+                skipped_count,
+                modified_count
+            );
+        } else if skipped_count > 0 {
+            info!("[DRY-RUN] All {} migrations already applied", skipped_count);
+        }
+    } else if applied_count > 0 || modified_count > 0 {
         info!(
             "Migration complete: {} applied, {} skipped, {} modified (need --force)",
             applied_count, skipped_count, modified_count

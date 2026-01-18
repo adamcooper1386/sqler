@@ -8,10 +8,16 @@ use tracing::{debug, info, warn};
 
 use crate::connection::{log_env_diagnostics, new_db_pool};
 use crate::file_utils::{find_sql_file_by_pattern, get_sql_dir, should_include_seed_file};
-use crate::operations::common::execute_sql_file;
+use crate::operations::common::{execute_sql_file, preview_sql_file};
 
 /// Run seed scripts (all or specific file)
-pub async fn seed(db_url: &str, env: &str, filename: Option<String>) -> Result<()> {
+pub async fn seed(
+    db_url: &str,
+    env: &str,
+    filename: Option<String>,
+    dry_run: bool,
+    verbose: bool,
+) -> Result<()> {
     let sql_dir = get_sql_dir()?;
     let seeds_dir = sql_dir.join("seeds");
 
@@ -22,32 +28,39 @@ pub async fn seed(db_url: &str, env: &str, filename: Option<String>) -> Result<(
         ));
     }
 
-    let db = match new_db_pool(db_url, 5).await {
-        Ok(pool) => pool,
-        Err(e) => {
-            log_env_diagnostics();
-            return Err(anyhow::anyhow!(
-                "Failed to connect to database for seeding: {}",
-                e
-            ));
-        }
-    };
-
     // Use environment from CLI/env var
     let env_filter = Some(env);
 
-    info!("Environment filter for seeds: {:?}", env_filter);
+    if dry_run {
+        info!("[DRY-RUN] Environment filter for seeds: {:?}", env_filter);
+    } else {
+        info!("Environment filter for seeds: {:?}", env_filter);
+    }
 
     let seed_files: Vec<PathBuf> = if let Some(pattern) = filename {
         // Run specific seed file
-        info!("Running specific seed file matching pattern: {}", pattern);
+        if dry_run {
+            info!(
+                "[DRY-RUN] Would run specific seed file matching pattern: {}",
+                pattern
+            );
+        } else {
+            info!("Running specific seed file matching pattern: {}", pattern);
+        }
         vec![find_sql_file_by_pattern(&seeds_dir, &pattern)?]
     } else {
         // Run all seed files with environment filtering
-        info!(
-            "Running all seed files with environment filter: {:?}",
-            env_filter
-        );
+        if dry_run {
+            info!(
+                "[DRY-RUN] Would run seed files with environment filter: {:?}",
+                env_filter
+            );
+        } else {
+            info!(
+                "Running all seed files with environment filter: {:?}",
+                env_filter
+            );
+        }
 
         let mut files = Vec::new();
         let entries = std::fs::read_dir(&seeds_dir)?;
@@ -80,6 +93,27 @@ pub async fn seed(db_url: &str, env: &str, filename: Option<String>) -> Result<(
         warn!("No seed files found to run");
         return Ok(());
     }
+
+    if dry_run {
+        info!("[DRY-RUN] Found {} seed file(s)", seed_files.len());
+        for seed_file in seed_files {
+            preview_sql_file(&seed_file, verbose)?;
+        }
+        info!("[DRY-RUN] Seed preview complete");
+        return Ok(());
+    }
+
+    // Connect to database only when actually executing
+    let db = match new_db_pool(db_url, 5).await {
+        Ok(pool) => pool,
+        Err(e) => {
+            log_env_diagnostics();
+            return Err(anyhow::anyhow!(
+                "Failed to connect to database for seeding: {}",
+                e
+            ));
+        }
+    };
 
     info!("Found {} seed file(s) to run", seed_files.len());
 

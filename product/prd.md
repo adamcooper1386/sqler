@@ -75,6 +75,17 @@ sqler is a Rust CLI tool for managing PostgreSQL (and eventually SQLite) databas
 | `--env` | `SQLER_ENV` | Environment for seed filtering: dev, prod, staging (default: dev) |
 | `--sql-dir` | `SQLER_DIR` | Override SQL files location |
 | `--verbose` | | Enable detailed logging |
+| `--dry-run` | | Preview operations without executing |
+
+### Dry Run Mode
+
+The `--dry-run` flag allows previewing operations without executing them:
+
+- Shows which files would be executed
+- With `--verbose`, displays the actual SQL statements that would be sent to the database
+- Works with all commands: `migrate`, `seed`, `create-db`, `drop-db`, `clean-db`, `set-permissions`, `query`, `query-file`
+- For `migrate`, connects to database to check tracking status but does not execute migrations
+- Cannot be combined with `--force`
 
 ## Planned Features
 
@@ -99,11 +110,7 @@ sqler is a Rust CLI tool for managing PostgreSQL (and eventually SQLite) databas
    - Creates `sql/migrations/`, `sql/seeds/`
    - Generates template `00-create-db.sql`, `00-drop-db.sql`
 
-4. **Dry Run Mode**
-   - `--dry-run` flag to preview operations
-   - Shows which files would be executed
-
-5. **Transaction Wrapping**
+4. **Transaction Wrapping**
    - `migrate --transaction` wraps all migrations in single transaction
    - Automatic rollback on failure
 

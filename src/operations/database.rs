@@ -8,15 +8,19 @@ use tracing::info;
 
 use crate::connection::{log_env_diagnostics, new_db_pool};
 use crate::file_utils::get_sql_dir;
-use crate::operations::common::execute_sql_file;
+use crate::operations::common::{execute_sql_file, preview_sql_file};
 
 const SQL_CREATE_DB_FILE_NAME: &str = "00-create-db.sql";
 const SQL_DROP_DB_FILE_NAME: &str = "00-drop-db.sql";
 const SQL_DROP_ALL_FILE_NAME: &str = "00-drop-all.sql";
 
 /// Create the database and user
-pub async fn create_db(root_db_url: &str) -> Result<()> {
-    info!("Creating database and user...");
+pub async fn create_db(root_db_url: &str, dry_run: bool, verbose: bool) -> Result<()> {
+    if dry_run {
+        info!("[DRY-RUN] Would create database and user...");
+    } else {
+        info!("Creating database and user...");
+    }
 
     let sql_dir = get_sql_dir()?;
     let sql_create_db_file = sql_dir.join(SQL_CREATE_DB_FILE_NAME);
@@ -27,6 +31,11 @@ pub async fn create_db(root_db_url: &str) -> Result<()> {
             "Database creation script not found: {}",
             sql_create_db_file.display()
         ));
+    }
+
+    if dry_run {
+        preview_sql_file(&sql_create_db_file, verbose)?;
+        return Ok(());
     }
 
     tracing::debug!("Getting root database connection for creation...");
@@ -47,8 +56,12 @@ pub async fn create_db(root_db_url: &str) -> Result<()> {
 }
 
 /// Drop the database and user
-pub async fn drop_db(root_db_url: &str) -> Result<()> {
-    info!("Dropping database and user...");
+pub async fn drop_db(root_db_url: &str, dry_run: bool, verbose: bool) -> Result<()> {
+    if dry_run {
+        info!("[DRY-RUN] Would drop database and user...");
+    } else {
+        info!("Dropping database and user...");
+    }
 
     let sql_dir = get_sql_dir()?;
     let sql_drop_db_file = sql_dir.join(SQL_DROP_DB_FILE_NAME);
@@ -59,6 +72,11 @@ pub async fn drop_db(root_db_url: &str) -> Result<()> {
             "Database drop script not found: {}",
             sql_drop_db_file.display()
         ));
+    }
+
+    if dry_run {
+        preview_sql_file(&sql_drop_db_file, verbose)?;
+        return Ok(());
     }
 
     tracing::debug!("Getting root database connection for dropping...");
@@ -79,22 +97,32 @@ pub async fn drop_db(root_db_url: &str) -> Result<()> {
 }
 
 /// Drop and recreate the database
-pub async fn recreate_db(root_db_url: &str) -> Result<()> {
-    info!("Recreating database...");
+pub async fn recreate_db(root_db_url: &str, dry_run: bool, verbose: bool) -> Result<()> {
+    if dry_run {
+        info!("[DRY-RUN] Would recreate database...");
+    } else {
+        info!("Recreating database...");
+    }
 
     // First drop (ignore errors if database doesn't exist)
-    let _ = drop_db(root_db_url).await;
+    let _ = drop_db(root_db_url, dry_run, verbose).await;
 
     // Then create
-    create_db(root_db_url).await?;
+    create_db(root_db_url, dry_run, verbose).await?;
 
-    info!("Database recreated successfully");
+    if !dry_run {
+        info!("Database recreated successfully");
+    }
     Ok(())
 }
 
 /// Clean the database (drop all tables/types/sequences but keep database and user)
-pub async fn clean_db(db_url: &str) -> Result<()> {
-    info!("Cleaning database (dropping all tables/types/sequences)...");
+pub async fn clean_db(db_url: &str, dry_run: bool, verbose: bool) -> Result<()> {
+    if dry_run {
+        info!("[DRY-RUN] Would clean database (drop all tables/types/sequences)...");
+    } else {
+        info!("Cleaning database (dropping all tables/types/sequences)...");
+    }
 
     let sql_dir = get_sql_dir()?;
     let sql_drop_all_file = sql_dir.join(SQL_DROP_ALL_FILE_NAME);
@@ -105,6 +133,11 @@ pub async fn clean_db(db_url: &str) -> Result<()> {
             "Database clean script not found: {}",
             sql_drop_all_file.display()
         ));
+    }
+
+    if dry_run {
+        preview_sql_file(&sql_drop_all_file, verbose)?;
+        return Ok(());
     }
 
     tracing::debug!("Getting application database connection for clean operation...");
@@ -163,8 +196,12 @@ pub async fn clean_db(db_url: &str) -> Result<()> {
 }
 
 /// Set database permissions (grants and ownership)
-pub async fn set_permissions(root_db_url: &str) -> Result<()> {
-    info!("Setting database permissions...");
+pub async fn set_permissions(root_db_url: &str, dry_run: bool, verbose: bool) -> Result<()> {
+    if dry_run {
+        info!("[DRY-RUN] Would set database permissions...");
+    } else {
+        info!("Setting database permissions...");
+    }
 
     let sql_dir = get_sql_dir()?;
     let permissions_file = sql_dir.join("permissions.sql");
@@ -174,6 +211,11 @@ pub async fn set_permissions(root_db_url: &str) -> Result<()> {
             "Permissions script not found: {}",
             permissions_file.display()
         ));
+    }
+
+    if dry_run {
+        preview_sql_file(&permissions_file, verbose)?;
+        return Ok(());
     }
 
     let root_db = match new_db_pool(root_db_url, 5).await {

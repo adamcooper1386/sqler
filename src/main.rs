@@ -54,20 +54,23 @@ async fn main() -> Result<()> {
             .ok_or_else(|| anyhow!("Neither ROOT_DATABASE_URL nor DATABASE_URL is set. Use --root-database-url, --database-url, or set environment variables."))
     };
 
+    let dry_run = cli.dry_run;
+    let verbose = cli.verbose;
+
     match cli.command {
-        Commands::CreateDb => create_db(&get_root_url()?).await?,
-        Commands::DropDb => drop_db(&get_root_url()?).await?,
-        Commands::RecreateDb => recreate_db(&get_root_url()?).await?,
-        Commands::CleanDb => clean_db(&get_db_url()?).await?,
+        Commands::CreateDb => create_db(&get_root_url()?, dry_run, verbose).await?,
+        Commands::DropDb => drop_db(&get_root_url()?, dry_run, verbose).await?,
+        Commands::RecreateDb => recreate_db(&get_root_url()?, dry_run, verbose).await?,
+        Commands::CleanDb => clean_db(&get_db_url()?, dry_run, verbose).await?,
         Commands::Migrate {
             filename,
             force,
             status,
-        } => migrate(&get_db_url()?, filename, force, status).await?,
-        Commands::Seed { filename } => seed(&get_db_url()?, &cli.env, filename).await?,
-        Commands::SetPermissions => set_permissions(&get_root_url()?).await?,
-        Commands::Query { sql } => query(&get_db_url()?, sql).await?,
-        Commands::QueryFile { file } => query_file(&get_db_url()?, file).await?,
+        } => migrate(&get_db_url()?, filename, force, status, dry_run, verbose).await?,
+        Commands::Seed { filename } => seed(&get_db_url()?, &cli.env, filename, dry_run, verbose).await?,
+        Commands::SetPermissions => set_permissions(&get_root_url()?, dry_run, verbose).await?,
+        Commands::Query { sql } => query(&get_db_url()?, sql, dry_run, verbose).await?,
+        Commands::QueryFile { file } => query_file(&get_db_url()?, file, dry_run, verbose).await?,
     }
 
     Ok(())

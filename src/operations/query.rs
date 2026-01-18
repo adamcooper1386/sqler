@@ -11,8 +11,40 @@ use crate::connection::{log_env_diagnostics, new_db_pool};
 use crate::parser::split_sql_statements;
 
 /// Execute a raw SQL query
-pub async fn query(db_url: &str, sql: String) -> Result<()> {
-    warn!("Executing raw SQL query - be careful!");
+pub async fn query(db_url: &str, sql: String, dry_run: bool, verbose: bool) -> Result<()> {
+    if dry_run {
+        info!("[DRY-RUN] Would execute raw SQL query");
+    } else {
+        warn!("Executing raw SQL query - be careful!");
+    }
+
+    // Split the SQL into statements
+    let statements = split_sql_statements(&sql);
+
+    if statements.is_empty() {
+        info!("No valid SQL statements to execute");
+        return Ok(());
+    }
+
+    if dry_run {
+        info!(
+            "[DRY-RUN] Would execute {} SQL statement{}",
+            statements.len(),
+            if statements.len() == 1 { "" } else { "s" }
+        );
+
+        if verbose {
+            for (i, statement) in statements.iter().enumerate() {
+                println!("  -- Statement {}/{}:", i + 1, statements.len());
+                for line in statement.lines() {
+                    println!("  {}", line);
+                }
+                println!();
+            }
+        }
+
+        return Ok(());
+    }
 
     let db = match new_db_pool(db_url, 5).await {
         Ok(pool) => pool,
@@ -24,14 +56,6 @@ pub async fn query(db_url: &str, sql: String) -> Result<()> {
             ));
         }
     };
-
-    // Split the SQL into statements
-    let statements = split_sql_statements(&sql);
-
-    if statements.is_empty() {
-        info!("No valid SQL statements to execute");
-        return Ok(());
-    }
 
     info!("Executing {} SQL statement(s)", statements.len());
 
@@ -122,8 +146,17 @@ pub async fn query(db_url: &str, sql: String) -> Result<()> {
 }
 
 /// Execute SQL from a file
-pub async fn query_file(db_url: &str, file_path: String) -> Result<()> {
-    warn!("Executing SQL from file: {} - be careful!", file_path);
+pub async fn query_file(
+    db_url: &str,
+    file_path: String,
+    dry_run: bool,
+    verbose: bool,
+) -> Result<()> {
+    if dry_run {
+        info!("[DRY-RUN] Would execute SQL from file: {}", file_path);
+    } else {
+        warn!("Executing SQL from file: {} - be careful!", file_path);
+    }
 
     // Read the file
     let sql = fs::read_to_string(&file_path)
@@ -132,7 +165,7 @@ pub async fn query_file(db_url: &str, file_path: String) -> Result<()> {
     info!("Read {} bytes from {}", sql.len(), file_path);
 
     // Delegate to the query function
-    query(db_url, sql).await
+    query(db_url, sql, dry_run, verbose).await
 }
 
 #[cfg(test)]
