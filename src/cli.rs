@@ -113,6 +113,10 @@ pub struct MigrateArgs {
     #[arg(long)]
     pub status: bool,
 
+    /// Wrap all migrations in a single transaction (all-or-nothing)
+    #[arg(long, short = 't')]
+    pub transaction: bool,
+
     #[command(subcommand)]
     pub command: Option<MigrateCommand>,
 }

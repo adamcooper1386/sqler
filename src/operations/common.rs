@@ -3,6 +3,7 @@
 //! This module contains shared functions used by multiple operation modules.
 
 use anyhow::Result;
+use sqlx::Acquire;
 use std::path::Path;
 use tracing::{debug, info, trace};
 
@@ -53,6 +54,56 @@ pub async fn execute_sql_file(db: &Db, file: &Path) -> Result<()> {
 
     debug!(
         "Successfully executed all statements from {}",
+        file.display()
+    );
+    Ok(())
+}
+
+/// Execute a SQL file within an existing transaction
+pub async fn execute_sql_file_in_transaction<'c>(
+    tx: &mut sqlx::Transaction<'c, sqlx::Postgres>,
+    file: &Path,
+) -> Result<()> {
+    debug!("Executing SQL file in transaction: {}", file.display());
+
+    let content = std::fs::read_to_string(file)?;
+    let statements = split_sql_statements(&content);
+
+    debug!("Found {} SQL statements in file", statements.len());
+
+    for (i, statement) in statements.iter().enumerate() {
+        trace!(
+            "Executing statement {}/{}: {}",
+            i + 1,
+            statements.len(),
+            if statement.len() > 100 {
+                format!("{}...", &statement[..100])
+            } else {
+                statement.clone()
+            }
+        );
+
+        let conn = tx.acquire().await?;
+        if let Err(e) = sqlx::query(statement).execute(&mut *conn).await {
+            return Err(anyhow::anyhow!(
+                "Failed to execute statement {} in {}: {}\n\
+                Statement was: {}\n\
+                Error details: {}",
+                i + 1,
+                file.display(),
+                e,
+                if statement.len() > 200 {
+                    format!("{}...", &statement[..200])
+                } else {
+                    statement.clone()
+                },
+                e
+            ));
+        }
+    }
+
+    debug!(
+        "Successfully executed all statements from {} (in transaction)",
         file.display()
     );
     Ok(())

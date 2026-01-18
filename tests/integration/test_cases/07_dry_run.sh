@@ -16,10 +16,10 @@ else
 fi
 
 # Should show files that would be executed
-if echo "$output" | grep -q "Would execute"; then
-    pass "Output shows 'Would execute' message"
+if echo "$output" | grep -q "Would apply"; then
+    pass "Output shows 'Would apply' message"
 else
-    fail "Output should show 'Would execute' message"
+    fail "Output should show 'Would apply' message"
 fi
 
 # Verify no migrations were actually applied

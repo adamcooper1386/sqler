@@ -24,6 +24,7 @@ sqler is a Rust CLI tool for managing PostgreSQL (and eventually SQLite) databas
 | `migrate <pattern>` | Run specific pending migration by number or name |
 | `migrate --status` | Show migration status without running |
 | `migrate --force <pattern>` | Re-run a specific migration (even if already applied) |
+| `migrate --transaction` | Run all migrations in a single transaction (all-or-nothing) |
 | `migrate down` | Roll back the most recently applied migration |
 | `migrate down <n>` | Roll back the n most recent migrations |
 | `migrate down --to <pattern>` | Roll back to a specific migration (exclusive) |
@@ -44,6 +45,12 @@ sqler is a Rust CLI tool for managing PostgreSQL (and eventually SQLite) databas
 - `migrate --status` shows rollback availability for each migration
 - Rolled-back migrations are removed from tracking (become "pending" again)
 - `--dry-run` shows which migrations would be rolled back
+
+**Transaction Mode:**
+- `migrate --transaction` (or `-t`) wraps all pending migrations in a single transaction
+- All-or-nothing execution: if any migration fails, all are rolled back
+- Cannot be combined with `--force`
+- Works with `--dry-run` to preview what would run
 
 ### Seeding System
 
@@ -106,13 +113,9 @@ The `--dry-run` flag allows previewing operations without executing them:
    - Creates `sql/migrations/`, `sql/seeds/`
    - Generates template `00-create-db.sql`, `00-drop-db.sql`
 
-2. **Transaction Wrapping**
-   - `migrate --transaction` wraps all migrations in single transaction
-   - Automatic rollback on failure
-
 ### Deprioritized
 
-3. **SQLite Support** (no current use case)
+2. **SQLite Support** (no current use case)
    - Add SQLite feature flag to sqlx dependency
    - Detect database type from connection string
    - Handle SQLite-specific syntax differences

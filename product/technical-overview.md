@@ -103,18 +103,23 @@ This is critical for PostgreSQL function definitions which contain semicolons in
 - Detects modified migrations via SHA-256 checksum comparison
 - `--status` flag shows migration state and rollback availability
 - `--force` flag re-runs specific migration and updates checksum
+- `--transaction` flag wraps all pending migrations in single transaction
 - **Rollback support** via `migrate down` command:
   - Looks for `.down.sql` file matching each migration
   - Rolls back in reverse application order (most recent first)
   - Deletes tracking record after successful rollback
   - Supports `migrate down`, `migrate down N`, `migrate down --to <pattern>`
+- **Transaction mode** via `--transaction` flag:
+  - Wraps all pending migrations in a single database transaction
+  - On failure, automatically rolls back all changes (all-or-nothing)
+  - Cannot be combined with `--force`
 
 **Migration Tracking (`tracking.rs`):**
 - Manages `_sqler_migrations` table (auto-created on first run)
 - Table schema: `id`, `filename` (unique), `checksum`, `applied_at`
 - `filename` stores relative path from migrations directory
 - `checksum` is SHA-256 hex of raw file bytes
-- Functions: `ensure_tracking_table`, `get_applied_migrations`, `get_applied_migrations_ordered`, `record_migration`, `update_migration_checksum`, `delete_migration_record`
+- Functions: `ensure_tracking_table`, `get_applied_migrations`, `get_applied_migrations_ordered`, `record_migration`, `record_migration_in_transaction`, `update_migration_checksum`, `delete_migration_record`
 
 **Seeds (`seed.rs`):**
 - Discovers files in `seeds/` directory (non-recursive currently)

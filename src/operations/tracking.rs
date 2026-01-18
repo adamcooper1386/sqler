@@ -105,6 +105,30 @@ pub async fn record_migration(db: &Db, filename: &str, checksum: &str) -> Result
     Ok(())
 }
 
+/// Record a newly applied migration within a transaction
+pub async fn record_migration_in_transaction<'c>(
+    tx: &mut sqlx::Transaction<'c, sqlx::Postgres>,
+    filename: &str,
+    checksum: &str,
+) -> Result<()> {
+    use sqlx::Acquire;
+
+    let conn = tx.acquire().await?;
+    sqlx::query("INSERT INTO _sqler_migrations (filename, checksum) VALUES ($1, $2)")
+        .bind(filename)
+        .bind(checksum)
+        .execute(&mut *conn)
+        .await
+        .with_context(|| {
+            format!(
+                "Failed to record migration {}. It may have been applied by another process.",
+                filename
+            )
+        })?;
+
+    Ok(())
+}
+
 /// Update checksum for a re-run migration (used with --force)
 pub async fn update_migration_checksum(db: &Db, filename: &str, checksum: &str) -> Result<()> {
     sqlx::query(

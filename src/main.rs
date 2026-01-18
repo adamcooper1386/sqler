@@ -74,6 +74,7 @@ async fn main() -> Result<()> {
                     args.pattern,
                     args.force,
                     args.status,
+                    args.transaction,
                     dry_run,
                     verbose,
                 )

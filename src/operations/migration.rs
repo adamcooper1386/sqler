@@ -12,11 +12,12 @@ use crate::file_utils::{
     find_down_migration, find_sql_file_recursive, get_migration_base_name, get_sql_dir,
     list_sql_files_recursive,
 };
-use crate::operations::common::{execute_sql_file, preview_sql_file};
+use crate::operations::common::{execute_sql_file, execute_sql_file_in_transaction, preview_sql_file};
 use crate::operations::tracking::{
     calculate_checksum, delete_migration_record, ensure_tracking_table, get_applied_migrations,
     get_applied_migrations_ordered, get_migration_status, get_relative_migration_path,
-    record_migration, update_migration_checksum, MigrationRecord, MigrationStatus,
+    record_migration, record_migration_in_transaction, update_migration_checksum, MigrationRecord,
+    MigrationStatus,
 };
 
 /// Run migrations (all or specific file) with tracking support
@@ -25,6 +26,7 @@ pub async fn migrate(
     filename: Option<String>,
     force: bool,
     status: bool,
+    transaction: bool,
     dry_run: bool,
     verbose: bool,
 ) -> Result<()> {
@@ -73,6 +75,13 @@ pub async fn migrate(
         ));
     }
 
+    // Validate --transaction with --force
+    if transaction && force {
+        return Err(anyhow::anyhow!(
+            "--transaction and --force cannot be used together"
+        ));
+    }
+
     let migration_files: Vec<PathBuf> = if let Some(ref pattern) = filename {
         // Run specific migration (now with recursive search)
         debug!("Looking for migration matching pattern: {}", pattern);
@@ -100,10 +109,10 @@ pub async fn migrate(
         return Ok(());
     }
 
-    let mut applied_count = 0;
+    // First pass: categorize all migrations
+    let mut pending: Vec<(PathBuf, String, String)> = Vec::new(); // (file, relative_path, checksum)
     let mut skipped_count = 0;
     let mut modified_count = 0;
-    let mut would_apply_count = 0;
 
     for migration_file in migration_files {
         let relative_path = get_relative_migration_path(&migrations_dir, &migration_file);
@@ -113,16 +122,7 @@ pub async fn migrate(
 
         match migration_status {
             MigrationStatus::Pending => {
-                if dry_run {
-                    preview_sql_file(&migration_file, verbose)?;
-                    would_apply_count += 1;
-                } else {
-                    info!("Running migration: {}", relative_path);
-                    execute_sql_file(&db, &migration_file).await?;
-                    record_migration(&db, &relative_path, &checksum).await?;
-                    debug!("Successfully completed migration: {}", relative_path);
-                    applied_count += 1;
-                }
+                pending.push((migration_file, relative_path, checksum));
             }
             MigrationStatus::Applied => {
                 debug!("Skipping already applied: {}", relative_path);
@@ -137,7 +137,6 @@ pub async fn migrate(
                     execute_sql_file(&db, &migration_file).await?;
                     update_migration_checksum(&db, &relative_path, &new_checksum).await?;
                     debug!("Successfully re-applied migration: {}", relative_path);
-                    applied_count += 1;
                 } else {
                     warn!(
                         "Migration {} has been modified since it was applied",
@@ -155,23 +154,75 @@ pub async fn migrate(
         }
     }
 
-    // Summary
+    // Handle dry-run
     if dry_run {
-        if would_apply_count > 0 {
+        for (file, relative_path, _) in &pending {
+            info!("[DRY-RUN] Would apply: {}", relative_path);
+            if verbose {
+                preview_sql_file(file, verbose)?;
+            }
+        }
+        if !pending.is_empty() {
             info!(
                 "[DRY-RUN] Would apply {} migration{}, {} already applied, {} modified",
-                would_apply_count,
-                if would_apply_count == 1 { "" } else { "s" },
+                pending.len(),
+                if pending.len() == 1 { "" } else { "s" },
                 skipped_count,
                 modified_count
             );
         } else if skipped_count > 0 {
             info!("[DRY-RUN] All {} migrations already applied", skipped_count);
         }
-    } else if applied_count > 0 || modified_count > 0 {
+        return Ok(());
+    }
+
+    // Execute pending migrations
+    let applied_count = if pending.is_empty() {
+        0
+    } else if transaction {
+        // Transaction mode: all-or-nothing
         info!(
-            "Migration complete: {} applied, {} skipped, {} modified (need --force)",
-            applied_count, skipped_count, modified_count
+            "Running {} migration{} in transaction...",
+            pending.len(),
+            if pending.len() == 1 { "" } else { "s" }
+        );
+        let mut tx = db.begin().await?;
+
+        for (file, relative_path, checksum) in &pending {
+            info!("  Running: {}", relative_path);
+            execute_sql_file_in_transaction(&mut tx, file).await?;
+            record_migration_in_transaction(&mut tx, relative_path, checksum).await?;
+            debug!("  Completed: {}", relative_path);
+        }
+
+        tx.commit().await?;
+        info!("Transaction committed successfully");
+        pending.len()
+    } else {
+        // Normal mode: one at a time
+        let mut count = 0;
+        for (file, relative_path, checksum) in &pending {
+            info!("Running migration: {}", relative_path);
+            execute_sql_file(&db, file).await?;
+            record_migration(&db, relative_path, checksum).await?;
+            debug!("Successfully completed migration: {}", relative_path);
+            count += 1;
+        }
+        count
+    };
+
+    // Summary
+    if applied_count > 0 || modified_count > 0 {
+        info!(
+            "Migration complete: {} applied, {} skipped, {} modified{}",
+            applied_count,
+            skipped_count,
+            modified_count,
+            if modified_count > 0 {
+                " (need --force)"
+            } else {
+                ""
+            }
         );
     } else if skipped_count > 0 {
         info!("All {} migrations already applied", skipped_count);
