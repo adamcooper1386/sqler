@@ -1,0 +1,182 @@
+# Technical Overview
+
+## Architecture
+
+sqler follows a modular architecture with clear separation of concerns:
+
+```
+src/
+├── main.rs          # Entry point, CLI dispatch
+├── lib.rs           # Public API re-exports
+├── cli.rs           # Clap command definitions
+├── connection.rs    # Database connection management
+├── file_utils.rs    # SQL file discovery and filtering
+├── parser.rs        # SQL statement splitting
+└── operations/
+    ├── mod.rs       # Module exports
+    ├── common.rs    # Shared execution logic
+    ├── database.rs  # create/drop/clean/recreate/permissions
+    ├── migration.rs # Migration execution
+    ├── query.rs     # Raw query execution
+    └── seed.rs      # Seed file execution
+```
+
+## Key Dependencies
+
+| Crate | Version | Purpose |
+|-------|---------|---------|
+| sqlx | 0.8.2 | Async PostgreSQL driver with connection pooling |
+| tokio | 1.0 | Async runtime |
+| clap | 4.5 | CLI argument parsing with derive macros |
+| tracing | 0.1 | Structured logging |
+| anyhow | 1.0 | Error handling with context |
+| url | 2.5 | Database URL parsing |
+
+### sqlx Features
+- `runtime-tokio-rustls` - Tokio runtime with rustls TLS
+- `postgres` - PostgreSQL support
+- `chrono` - Date/time type support
+- `uuid` - UUID type support
+
+## Core Components
+
+### Connection Management (`connection.rs`)
+
+Two connection types:
+1. **App Connection** - Uses `get_db_url()`, connects as application user
+2. **Root Connection** - Uses `get_root_db_url()`, connects as admin for DDL
+
+Connection pooling via `PgPoolOptions` with configurable max connections.
+
+**Security:** Passwords are masked in all log output via `mask_password()`.
+
+### SQL Parser (`parser.rs`)
+
+Custom state-machine parser that correctly handles:
+- Dollar-quoted strings (`$$...$$`, `$BODY$...$BODY$`)
+- Single-quoted strings with escaped quotes (`'it''s'`)
+- SQL line comments (`-- comment`)
+- Block comments (`/* comment */`)
+- Multi-statement files
+
+This is critical for PostgreSQL function definitions which contain semicolons inside function bodies.
+
+### File Discovery (`file_utils.rs`)
+
+**Directory Resolution:**
+1. Check `--sql-dir` CLI arg or `SQLER_DIR` env var
+2. Check if already in `sql/sql` directory
+3. Look for `sql/sql` from current directory
+4. Walk up parent directories looking for `sql/sql`
+
+**Pattern Matching:**
+- Exact filename: `01-create-schema.sql`
+- Number prefix: `01` matches `01-create-schema.sql`
+- Name without extension: `create-schema`
+- Partial matches with disambiguation
+
+**Environment Filtering:**
+- Parses environment from filename: `seed-dev.sql` → `dev`
+- Supports: `dev`, `test`, `staging`, `prod`, `production`, `local`
+- Files without environment suffix always included
+- Environment-specific files only run when filter matches
+
+### Operations
+
+**Database Lifecycle (`database.rs`):**
+- `create_db` - Executes `00-create-db.sql` via root connection
+- `drop_db` - Executes `00-drop-db.sql` via root connection
+- `recreate_db` - Drop (ignoring errors) + create
+- `clean_db` - Executes `00-drop-all.sql` via app connection
+- `set_permissions` - Executes `permissions.sql` via root connection
+
+**Migrations (`migration.rs`):**
+- Discovers files recursively in `migrations/` directory
+- Skips `old/`, `backup/`, `archive/` subdirectories
+- Executes in alphabetical order (path-based sorting)
+- Uses app connection
+
+**Seeds (`seed.rs`):**
+- Discovers files in `seeds/` directory (non-recursive currently)
+- Applies environment filtering based on detected environment
+- Gracefully handles duplicate key errors (logs warning, continues)
+- Uses app connection
+
+**Query Execution (`query.rs`):**
+- Splits input into statements
+- Detects SELECT/WITH/TABLE/VALUES as read queries
+- Read queries: fetch and display results
+- Write queries: execute and report rows affected
+
+## Error Handling
+
+Uses `anyhow::Result` throughout for ergonomic error propagation with context.
+
+On database errors:
+1. Log connection diagnostics (env vars, masked URLs)
+2. Include truncated SQL in error message
+3. Propagate error with full context chain
+
+## Logging
+
+Uses `tracing` with levels:
+- `info` - User-facing status messages
+- `debug` - Detailed execution flow (enabled with `--verbose`)
+- `trace` - SQL statements and sensitive data (env-filter controlled)
+- `warn` - Non-fatal issues (duplicate keys, missing optional files)
+- `error` - Fatal errors before panic/return
+
+## Testing
+
+- Unit tests in each module using `#[cfg(test)]`
+- `tempfile` crate for filesystem tests
+- `serial_test` for tests that modify environment variables
+- Integration tests would require actual database (not currently implemented)
+
+## Future Architecture Considerations
+
+### Migration Tracking
+
+New table schema:
+```sql
+CREATE TABLE IF NOT EXISTS _sqler_migrations (
+    id SERIAL PRIMARY KEY,
+    filename TEXT NOT NULL UNIQUE,
+    checksum TEXT NOT NULL,
+    applied_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+```
+
+New module: `operations/tracking.rs`
+- `get_applied_migrations(db) -> Vec<Migration>`
+- `record_migration(db, filename, checksum)`
+- `is_migration_applied(db, filename) -> bool`
+
+### SQLite Support
+
+Abstract database operations behind trait:
+```rust
+pub trait Database {
+    async fn connect(url: &str) -> Result<Self>;
+    async fn execute(&self, sql: &str) -> Result<u64>;
+    async fn fetch_all(&self, sql: &str) -> Result<Vec<Row>>;
+}
+```
+
+Detect backend from URL scheme:
+- `postgres://` or `postgresql://` → PostgreSQL
+- `sqlite://` or file path → SQLite
+
+### Rollback Support
+
+File convention:
+- `01-create-users.up.sql` - Forward migration
+- `01-create-users.down.sql` - Rollback migration
+
+New commands:
+- `migrate down` - Run most recent down migration
+- `migrate down --to <pattern>` - Rollback to specific point
+
+Tracking table update:
+- Remove row on rollback
+- Optionally store down migration checksum

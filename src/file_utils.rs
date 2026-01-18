@@ -1,0 +1,439 @@
+//! File discovery and management utilities for SQL files
+//!
+//! This module provides functions to discover SQL files, filter by environment,
+//! and match files by pattern.
+
+use anyhow::Result;
+use std::path::{Path, PathBuf};
+use std::sync::OnceLock;
+
+static SQL_DIR_OVERRIDE: OnceLock<Option<PathBuf>> = OnceLock::new();
+
+/// Set the SQL directory override (from CLI arg or env var)
+pub fn set_sql_dir_override(dir: Option<PathBuf>) {
+    let _ = SQL_DIR_OVERRIDE.set(dir);
+}
+
+/// Get the SQL directory path from the project root
+pub fn get_sql_dir() -> Result<PathBuf> {
+    // Check for override first (from CLI arg or env var)
+    if let Some(Some(dir)) = SQL_DIR_OVERRIDE.get() {
+        if dir.exists() {
+            return Ok(dir.clone());
+        } else {
+            return Err(anyhow::anyhow!(
+                "SQL directory specified but not found: {}",
+                dir.display()
+            ));
+        }
+    }
+
+    let current_dir = std::env::current_dir()?;
+
+    // Check if we're already in the sql/sql directory
+    if current_dir.file_name().and_then(|n| n.to_str()) == Some("sql")
+        && current_dir
+            .parent()
+            .and_then(|p| p.file_name())
+            .and_then(|n| n.to_str())
+            == Some("sql")
+    {
+        return Ok(current_dir);
+    }
+
+    // Check if we're in the sql crate directory and sql/sql exists
+    if current_dir.ends_with("sql") && current_dir.join("sql").exists() {
+        return Ok(current_dir.join("sql"));
+    }
+
+    // Check if sql/sql exists from current directory (workspace root)
+    if current_dir.join("sql").join("sql").exists() {
+        return Ok(current_dir.join("sql").join("sql"));
+    }
+
+    // Try parent directories
+    let mut dir = current_dir.as_path();
+    while let Some(parent) = dir.parent() {
+        if parent.join("sql").join("sql").exists() {
+            return Ok(parent.join("sql").join("sql"));
+        }
+        dir = parent;
+    }
+
+    Err(anyhow::anyhow!(
+        "Could not find sql directory. Expected either:\n\
+         - 'sql/sql' (when running from workspace root)\n\
+         - 'sql' (when running from sql crate directory)\n\
+         Please run from the correct directory or ensure SQL files are present."
+    ))
+}
+
+/// Parse environment from filename (e.g., "01-seed-dev.sql" -> Some("dev"))
+pub fn parse_environment_from_filename(filename: &str) -> Option<&str> {
+    // Check for patterns like:
+    // - seed-dev.sql (environment at end)
+    // - seed-prod.sql (environment at end)
+    // - 01-seed-test.sql (environment at end)
+    // - 01-dev-unit.sql (environment in middle)
+    // - migration-staging.sql (environment at end)
+
+    let name = filename.trim_end_matches(".sql");
+
+    // Common environment suffixes
+    let environments = ["dev", "test", "staging", "prod", "production", "local"];
+
+    for env in &environments {
+        // Check for environment at the end: name-env
+        if name.ends_with(&format!("-{}", env)) {
+            return Some(env);
+        }
+        // Check for environment in the middle: prefix-env-suffix
+        if name.contains(&format!("-{}-", env)) {
+            return Some(env);
+        }
+    }
+
+    None
+}
+
+/// Determine if a seed file should be included based on environment filter
+pub fn should_include_seed_file(filename: &str, env_filter: Option<&str>) -> bool {
+    let file_env = parse_environment_from_filename(filename);
+
+    match (file_env, env_filter) {
+        // If file has no environment, always include it
+        (None, _) => true,
+        // If no filter specified, only include files without environment
+        (Some(_), None) => false,
+        // If filter specified, include if environments match
+        (Some(file_env), Some(filter)) => file_env == filter,
+    }
+}
+
+/// Find SQL file by pattern in a directory
+/// Pattern can be:
+/// - Exact filename: "01-create-schema.sql"
+/// - Number prefix: "01" (matches "01-create-schema.sql")
+/// - Name without extension: "create-schema" (matches "01-create-schema.sql")
+pub fn find_sql_file_by_pattern(dir: &Path, pattern: &str) -> Result<PathBuf> {
+    // If pattern is already a valid file, return it
+    if pattern.ends_with(".sql") {
+        let path = dir.join(pattern);
+        if path.exists() {
+            return Ok(path);
+        }
+    }
+
+    // Try pattern with .sql extension
+    let with_extension = format!("{}.sql", pattern);
+    let path = dir.join(&with_extension);
+    if path.exists() {
+        return Ok(path);
+    }
+
+    // Read directory and look for matches
+    let entries = std::fs::read_dir(dir)?;
+    let mut candidates = Vec::new();
+
+    for entry in entries {
+        let entry = entry?;
+        let file_name = entry.file_name();
+        let file_name = file_name.to_string_lossy();
+
+        if !file_name.ends_with(".sql") {
+            continue;
+        }
+
+        // Check various matching patterns
+        if file_name == pattern
+            || file_name == with_extension
+            || file_name.starts_with(&format!("{}-", pattern))
+            || file_name.starts_with(&format!("{}.", pattern))
+            || file_name.contains(&format!("-{}.sql", pattern))
+            || file_name.contains(&format!("-{}-", pattern))
+        {
+            candidates.push((file_name.to_string(), entry.path()));
+        }
+    }
+
+    match candidates.len() {
+        0 => Err(anyhow::anyhow!(
+            "No SQL file found matching pattern '{}' in {}",
+            pattern,
+            dir.display()
+        )),
+        1 => Ok(candidates[0].1.clone()),
+        _ => {
+            // Multiple matches, try to find the best one
+            // Prefer exact matches after number prefix
+            for (name, path) in &candidates {
+                if name.starts_with(&format!("{}-", pattern)) {
+                    return Ok(path.clone());
+                }
+            }
+
+            // If no exact prefix match, return error with all candidates
+            let names: Vec<String> = candidates.iter().map(|(n, _)| n.clone()).collect();
+            Err(anyhow::anyhow!(
+                "Multiple SQL files match pattern '{}': {}",
+                pattern,
+                names.join(", ")
+            ))
+        }
+    }
+}
+
+/// List all SQL files in a directory, optionally filtered by environment
+pub fn list_sql_files(dir: &Path, env_filter: Option<&str>) -> Result<Vec<PathBuf>> {
+    let mut files = Vec::new();
+
+    let entries = std::fs::read_dir(dir)?;
+    for entry in entries {
+        let entry = entry?;
+        let path = entry.path();
+
+        if path.extension().and_then(|s| s.to_str()) == Some("sql") {
+            let file_name = path.file_name().and_then(|s| s.to_str()).unwrap_or("");
+
+            if env_filter.is_none() || should_include_seed_file(file_name, env_filter) {
+                files.push(path);
+            }
+        }
+    }
+
+    // Sort files for consistent ordering
+    files.sort();
+    Ok(files)
+}
+
+/// Recursively collect all SQL files from a directory and its subdirectories
+pub fn list_sql_files_recursive(dir: &Path, env_filter: Option<&str>) -> Result<Vec<PathBuf>> {
+    let mut files = Vec::new();
+
+    if !dir.exists() {
+        return Ok(files);
+    }
+
+    let entries = std::fs::read_dir(dir)?;
+    for entry in entries {
+        let entry = entry?;
+        let path = entry.path();
+
+        if path.is_dir() {
+            // Skip certain directories
+            let dir_name = path.file_name().and_then(|n| n.to_str()).unwrap_or("");
+
+            if dir_name == "old" || dir_name == "backup" || dir_name == "archive" {
+                continue;
+            }
+
+            // Recursively collect from subdirectories
+            files.extend(list_sql_files_recursive(&path, env_filter)?);
+        } else if path.extension().and_then(|s| s.to_str()) == Some("sql") {
+            let file_name = path.file_name().and_then(|s| s.to_str()).unwrap_or("");
+
+            if env_filter.is_none() || should_include_seed_file(file_name, env_filter) {
+                files.push(path);
+            }
+        }
+    }
+
+    // Sort files for consistent ordering
+    // This will naturally sort by subdirectory name first (alpha before beta)
+    // then by file name within each subdirectory
+    files.sort();
+    Ok(files)
+}
+
+/// Recursively search for a SQL file matching the pattern
+pub fn find_sql_file_recursive(dir: &Path, pattern: &str) -> Result<Option<PathBuf>> {
+    if !dir.exists() {
+        return Ok(None);
+    }
+
+    // First check in the current directory
+    if let Ok(file) = find_sql_file_by_pattern(dir, pattern) {
+        return Ok(Some(file));
+    }
+
+    // Then check subdirectories
+    let entries = std::fs::read_dir(dir)?;
+    for entry in entries {
+        let entry = entry?;
+        let path = entry.path();
+
+        if path.is_dir() {
+            if let Some(found) = find_sql_file_recursive(&path, pattern)? {
+                return Ok(Some(found));
+            }
+        }
+    }
+
+    Ok(None)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::fs;
+    use tempfile::TempDir;
+
+    #[test]
+    fn test_environment_parsing_with_middle_position() {
+        // Regression test: environment can be in the middle of filename (01-dev-unit.sql)
+        // or at the end (01-seed-dev.sql)
+        assert_eq!(
+            parse_environment_from_filename("01-dev-unit.sql"),
+            Some("dev")
+        );
+        assert_eq!(
+            parse_environment_from_filename("02-dev-integration.sql"),
+            Some("dev")
+        );
+        assert_eq!(
+            parse_environment_from_filename("03-dev-app.sql"),
+            Some("dev")
+        );
+        assert_eq!(
+            parse_environment_from_filename("04-prod-sys.sql"),
+            Some("prod")
+        );
+
+        // Test filtering logic works correctly for middle-positioned environments
+        assert!(!should_include_seed_file("01-dev-unit.sql", Some("prod")));
+        assert!(!should_include_seed_file(
+            "02-dev-integration.sql",
+            Some("prod")
+        ));
+        assert!(!should_include_seed_file("03-dev-app.sql", Some("prod")));
+        assert!(should_include_seed_file("04-prod-sys.sql", Some("prod")));
+
+        // Test filtering for dev environment
+        assert!(should_include_seed_file("01-dev-unit.sql", Some("dev")));
+        assert!(should_include_seed_file(
+            "02-dev-integration.sql",
+            Some("dev")
+        ));
+        assert!(should_include_seed_file("03-dev-app.sql", Some("dev")));
+        assert!(!should_include_seed_file("04-prod-sys.sql", Some("dev")));
+    }
+
+    #[test]
+    fn test_parse_environment_from_filename() {
+        assert_eq!(
+            parse_environment_from_filename("01-seed-dev.sql"),
+            Some("dev")
+        );
+        assert_eq!(
+            parse_environment_from_filename("seed-prod.sql"),
+            Some("prod")
+        );
+        assert_eq!(
+            parse_environment_from_filename("02-data-test.sql"),
+            Some("test")
+        );
+        assert_eq!(
+            parse_environment_from_filename("migration-staging.sql"),
+            Some("staging")
+        );
+        assert_eq!(
+            parse_environment_from_filename("01-create-schema.sql"),
+            None
+        );
+        assert_eq!(parse_environment_from_filename("seed.sql"), None);
+    }
+
+    #[test]
+    fn test_should_include_seed_file() {
+        // File with no environment should always be included
+        assert!(should_include_seed_file("01-seed.sql", None));
+        assert!(should_include_seed_file("01-seed.sql", Some("dev")));
+        assert!(should_include_seed_file("01-seed.sql", Some("prod")));
+
+        // File with environment should only be included with matching filter
+        assert!(!should_include_seed_file("01-seed-dev.sql", None));
+        assert!(should_include_seed_file("01-seed-dev.sql", Some("dev")));
+        assert!(!should_include_seed_file("01-seed-dev.sql", Some("prod")));
+
+        assert!(!should_include_seed_file("seed-prod.sql", None));
+        assert!(!should_include_seed_file("seed-prod.sql", Some("dev")));
+        assert!(should_include_seed_file("seed-prod.sql", Some("prod")));
+    }
+
+    #[test]
+    fn test_find_sql_file_by_pattern() -> Result<()> {
+        let temp_dir = TempDir::new()?;
+        let dir = temp_dir.path();
+
+        // Create test files
+        fs::write(dir.join("01-create-schema.sql"), "CREATE TABLE test;")?;
+        fs::write(dir.join("02-add-users.sql"), "INSERT INTO users;")?;
+        fs::write(dir.join("03-seed-data.sql"), "INSERT INTO data;")?;
+
+        // Test exact filename
+        let found = find_sql_file_by_pattern(dir, "01-create-schema.sql")?;
+        assert_eq!(found.file_name().unwrap(), "01-create-schema.sql");
+
+        // Test number prefix
+        let found = find_sql_file_by_pattern(dir, "01")?;
+        assert_eq!(found.file_name().unwrap(), "01-create-schema.sql");
+
+        // Test name without extension
+        let found = find_sql_file_by_pattern(dir, "02-add-users")?;
+        assert_eq!(found.file_name().unwrap(), "02-add-users.sql");
+
+        // Test partial name match
+        let found = find_sql_file_by_pattern(dir, "03")?;
+        assert_eq!(found.file_name().unwrap(), "03-seed-data.sql");
+
+        // Test non-existent file
+        let result = find_sql_file_by_pattern(dir, "99-nonexistent");
+        assert!(result.is_err());
+
+        Ok(())
+    }
+
+    #[test]
+    fn test_find_sql_file_ambiguous() -> Result<()> {
+        let temp_dir = TempDir::new()?;
+        let dir = temp_dir.path();
+
+        // Create files that don't have clear prefix priority
+        fs::write(dir.join("migration-01.sql"), "")?;
+        fs::write(dir.join("seed-01.sql"), "")?;
+
+        // Should return error for ambiguous pattern "01"
+        let result = find_sql_file_by_pattern(dir, "01");
+        assert!(result.is_err());
+        assert!(result.unwrap_err().to_string().contains("Multiple"));
+
+        Ok(())
+    }
+
+    #[test]
+    fn test_list_sql_files() -> Result<()> {
+        let temp_dir = TempDir::new()?;
+        let dir = temp_dir.path();
+
+        // Create test files
+        fs::write(dir.join("01-schema.sql"), "")?;
+        fs::write(dir.join("02-seed.sql"), "")?;
+        fs::write(dir.join("03-seed-dev.sql"), "")?;
+        fs::write(dir.join("04-seed-prod.sql"), "")?;
+        fs::write(dir.join("readme.txt"), "")?; // Non-SQL file
+
+        // List all SQL files (no env filter)
+        let files = list_sql_files(dir, None)?;
+        assert_eq!(files.len(), 4); // All SQL files
+
+        // List dev files
+        let files = list_sql_files(dir, Some("dev"))?;
+        assert_eq!(files.len(), 3); // Files without env + dev files
+
+        // List prod files
+        let files = list_sql_files(dir, Some("prod"))?;
+        assert_eq!(files.len(), 3); // Files without env + prod files
+
+        Ok(())
+    }
+}

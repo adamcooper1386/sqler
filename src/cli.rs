@@ -1,0 +1,71 @@
+//! Command-line interface definitions
+//!
+//! This module defines the CLI structure and commands for the SQL tool.
+
+use clap::{Parser, Subcommand};
+use std::path::PathBuf;
+
+#[derive(Parser)]
+#[command(name = "sqler")]
+#[command(author, version, about, long_about = None)]
+pub struct Cli {
+    /// Path to SQL files directory (can be set via SQLER_DIR env var)
+    #[arg(long, global = true, env)]
+    pub sql_dir: Option<PathBuf>,
+
+    /// Enable verbose logging
+    #[arg(short, long, global = true)]
+    pub verbose: bool,
+
+    #[command(subcommand)]
+    pub command: Commands,
+}
+
+#[derive(Subcommand)]
+pub enum Commands {
+    /// Create the database and user
+    #[command(name = "create-db")]
+    CreateDb,
+
+    /// Drop the database and user
+    #[command(name = "drop-db")]
+    DropDb,
+
+    /// Drop and recreate the database
+    #[command(name = "recreate-db")]
+    RecreateDb,
+
+    /// Clean the database (drop all tables/types/sequences but keep database and user)
+    #[command(name = "clean-db")]
+    CleanDb,
+
+    /// Run migrations (all or specific file)
+    Migrate {
+        /// Optional migration file name or pattern (e.g., "01" or "01-create-schema")
+        filename: Option<String>,
+    },
+
+    /// Run seed scripts (all or specific file)
+    Seed {
+        /// Optional seed file name or pattern (e.g., "02" or "02-generic-foods")
+        /// If not specified, runs all seed files
+        filename: Option<String>,
+    },
+
+    /// Execute a raw SQL query (be careful!)
+    Query {
+        /// SQL query to execute
+        sql: String,
+    },
+
+    /// Execute SQL from a file (be careful!)
+    #[command(name = "query-file")]
+    QueryFile {
+        /// Path to SQL file to execute
+        file: String,
+    },
+
+    /// Set database permissions (grants and ownership)
+    #[command(name = "set-permissions")]
+    SetPermissions,
+}
