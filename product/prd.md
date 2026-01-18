@@ -20,10 +20,16 @@ sqler is a Rust CLI tool for managing PostgreSQL (and eventually SQLite) databas
 
 | Command | Description |
 |---------|-------------|
-| `migrate` | Run all migrations from `sql/migrations/` |
-| `migrate <pattern>` | Run specific migration by number or name |
+| `migrate` | Run pending migrations from `sql/migrations/` |
+| `migrate <pattern>` | Run specific pending migration by number or name |
+| `migrate --status` | Show migration status without running |
+| `migrate --force <pattern>` | Re-run a specific migration (even if already applied) |
 
 **Features:**
+- **Migration Tracking**: Tracks applied migrations in `_sqler_migrations` table
+- Stores filename, SHA-256 checksum, and applied timestamp
+- Skips already-applied migrations (idempotent)
+- Detects modified migrations (warns if file changed after applying)
 - Recursive directory scanning (supports subdirectories)
 - Pattern matching: `01`, `01-create`, `create-schema.sql` all work
 - Alphabetical ordering ensures consistent execution
@@ -74,22 +80,15 @@ sqler is a Rust CLI tool for managing PostgreSQL (and eventually SQLite) databas
    - Support `ROOT_DATABASE_URL` for admin operations (or fall back to DATABASE_URL)
    - Maintain backwards compatibility during transition
 
-2. **Migration Tracking**
-   - Create `_sqler_migrations` table to track applied migrations
-   - Store: filename, checksum, applied_at timestamp
-   - `migrate` skips already-applied migrations
-   - `migrate --force <pattern>` to re-run specific migration
-   - `migrate --status` to show migration state
-
 ### P1: High Priority
 
-3. **SQLite Support**
+2. **SQLite Support**
    - Add SQLite feature flag to sqlx dependency
    - Detect database type from connection string
    - Handle SQLite-specific syntax differences
    - Single-file database support (no create-db/drop-db needed)
 
-4. **Rollback Support**
+3. **Rollback Support**
    - Convention: `migrations/01-create-users.up.sql` + `01-create-users.down.sql`
    - `migrate down` runs most recent down migration
    - `migrate down <n>` rolls back n migrations
@@ -97,16 +96,16 @@ sqler is a Rust CLI tool for managing PostgreSQL (and eventually SQLite) databas
 
 ### P2: Nice to Have
 
-5. **Init Command**
+4. **Init Command**
    - `sqler init` scaffolds directory structure
    - Creates `sql/migrations/`, `sql/seeds/`
    - Generates template `00-create-db.sql`, `00-drop-db.sql`
 
-6. **Dry Run Mode**
+5. **Dry Run Mode**
    - `--dry-run` flag to preview operations
    - Shows which files would be executed
 
-7. **Transaction Wrapping**
+6. **Transaction Wrapping**
    - `migrate --transaction` wraps all migrations in single transaction
    - Automatic rollback on failure
 

@@ -44,7 +44,11 @@ async fn main() -> Result<()> {
         Commands::DropDb => drop_db().await?,
         Commands::RecreateDb => recreate_db().await?,
         Commands::CleanDb => clean_db().await?,
-        Commands::Migrate { filename } => migrate(filename).await?,
+        Commands::Migrate {
+            filename,
+            force,
+            status,
+        } => migrate(filename, force, status).await?,
         Commands::Seed { filename } => seed(filename).await?,
         Commands::SetPermissions => set_permissions().await?,
         Commands::Query { sql } => query(sql).await?,

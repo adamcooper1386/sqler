@@ -16,9 +16,10 @@ src/
     ├── mod.rs       # Module exports
     ├── common.rs    # Shared execution logic
     ├── database.rs  # create/drop/clean/recreate/permissions
-    ├── migration.rs # Migration execution
+    ├── migration.rs # Migration execution with tracking
     ├── query.rs     # Raw query execution
-    └── seed.rs      # Seed file execution
+    ├── seed.rs      # Seed file execution
+    └── tracking.rs  # Migration tracking table operations
 ```
 
 ## Key Dependencies
@@ -31,6 +32,7 @@ src/
 | tracing | 0.1 | Structured logging |
 | anyhow | 1.0 | Error handling with context |
 | url | 2.5 | Database URL parsing |
+| sha2 | 0.10 | SHA-256 checksums for migration tracking |
 
 ### sqlx Features
 - `runtime-tokio-rustls` - Tokio runtime with rustls TLS
@@ -95,6 +97,18 @@ This is critical for PostgreSQL function definitions which contain semicolons in
 - Skips `old/`, `backup/`, `archive/` subdirectories
 - Executes in alphabetical order (path-based sorting)
 - Uses app connection
+- **Tracks applied migrations** via `_sqler_migrations` table
+- Skips already-applied migrations (idempotent execution)
+- Detects modified migrations via SHA-256 checksum comparison
+- `--status` flag shows migration state without executing
+- `--force` flag re-runs specific migration and updates checksum
+
+**Migration Tracking (`tracking.rs`):**
+- Manages `_sqler_migrations` table (auto-created on first run)
+- Table schema: `id`, `filename` (unique), `checksum`, `applied_at`
+- `filename` stores relative path from migrations directory
+- `checksum` is SHA-256 hex of raw file bytes
+- Functions: `ensure_tracking_table`, `get_applied_migrations`, `record_migration`, `update_migration_checksum`
 
 **Seeds (`seed.rs`):**
 - Discovers files in `seeds/` directory (non-recursive currently)
@@ -134,23 +148,6 @@ Uses `tracing` with levels:
 - Integration tests would require actual database (not currently implemented)
 
 ## Future Architecture Considerations
-
-### Migration Tracking
-
-New table schema:
-```sql
-CREATE TABLE IF NOT EXISTS _sqler_migrations (
-    id SERIAL PRIMARY KEY,
-    filename TEXT NOT NULL UNIQUE,
-    checksum TEXT NOT NULL,
-    applied_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
-);
-```
-
-New module: `operations/tracking.rs`
-- `get_applied_migrations(db) -> Vec<Migration>`
-- `record_migration(db, filename, checksum)`
-- `is_migration_applied(db, filename) -> bool`
 
 ### SQLite Support
 

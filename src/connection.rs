@@ -127,15 +127,37 @@ pub fn mask_password_public(url: &str) -> String {
 }
 
 /// Mask passwords in database URLs for safe logging
+/// Handles URLs like: postgres://user:password@host:port/db
+/// Also handles passwords containing @ symbols by finding the last @ as the host delimiter
 fn mask_password(url: &str) -> String {
-    if let Some(at_pos) = url.find('@') {
-        if let Some(colon_pos) = url[..at_pos].rfind(':') {
-            let mut masked = url.to_string();
-            masked.replace_range(colon_pos + 1..at_pos, "****");
-            return masked;
-        }
+    // Find the scheme separator (://)
+    let Some(scheme_end) = url.find("://") else {
+        return url.to_string();
+    };
+    let after_scheme = scheme_end + 3;
+
+    // Find the last @ which separates credentials from host
+    let Some(at_pos) = url.rfind('@') else {
+        return url.to_string();
+    };
+
+    // The @ must be after the scheme
+    if at_pos <= after_scheme {
+        return url.to_string();
     }
-    url.to_string()
+
+    // Look for the colon separating user from password (after scheme, before @)
+    let credentials = &url[after_scheme..at_pos];
+    let Some(colon_pos) = credentials.find(':') else {
+        // No password in URL (just user@host)
+        return url.to_string();
+    };
+
+    // Build masked URL: scheme + user + :****@ + rest
+    let absolute_colon = after_scheme + colon_pos;
+    let mut masked = url.to_string();
+    masked.replace_range(absolute_colon + 1..at_pos, "****");
+    masked
 }
 
 #[cfg(test)]
@@ -205,5 +227,51 @@ mod tests {
         std::env::remove_var("DO_DATABASE_URL");
         std::env::remove_var("DEV_POSTGRES_URL");
         get_root_db_url();
+    }
+
+    #[test]
+    fn test_mask_password_standard_url() {
+        let url = "postgres://user:secretpassword@localhost:5432/mydb";
+        let masked = mask_password(url);
+        assert_eq!(masked, "postgres://user:****@localhost:5432/mydb");
+    }
+
+    #[test]
+    fn test_mask_password_complex_password() {
+        // Password with special characters
+        let url = "postgres://admin:p@ss:word!@db.example.com:5432/production";
+        let masked = mask_password(url);
+        assert_eq!(masked, "postgres://admin:****@db.example.com:5432/production");
+    }
+
+    #[test]
+    fn test_mask_password_no_password() {
+        // URL without password (just user)
+        let url = "postgres://user@localhost:5432/mydb";
+        let masked = mask_password(url);
+        // No colon before @, so nothing to mask
+        assert_eq!(masked, "postgres://user@localhost:5432/mydb");
+    }
+
+    #[test]
+    fn test_mask_password_no_credentials() {
+        // URL without any credentials
+        let url = "postgres://localhost:5432/mydb";
+        let masked = mask_password(url);
+        assert_eq!(masked, "postgres://localhost:5432/mydb");
+    }
+
+    #[test]
+    fn test_mask_password_empty_password() {
+        let url = "postgres://user:@localhost:5432/mydb";
+        let masked = mask_password(url);
+        assert_eq!(masked, "postgres://user:****@localhost:5432/mydb");
+    }
+
+    #[test]
+    fn test_mask_password_public_wrapper() {
+        // Test that the public wrapper works the same as private function
+        let url = "postgres://user:secret@localhost/db";
+        assert_eq!(mask_password_public(url), mask_password(url));
     }
 }

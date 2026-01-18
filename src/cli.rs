@@ -43,6 +43,14 @@ pub enum Commands {
     Migrate {
         /// Optional migration file name or pattern (e.g., "01" or "01-create-schema")
         filename: Option<String>,
+
+        /// Force re-run of a migration even if already applied (requires a pattern)
+        #[arg(long, short = 'f')]
+        force: bool,
+
+        /// Show migration status without running any migrations
+        #[arg(long)]
+        status: bool,
     },
 
     /// Run seed scripts (all or specific file)

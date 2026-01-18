@@ -436,4 +436,211 @@ mod tests {
 
         Ok(())
     }
+
+    #[test]
+    fn test_list_sql_files_recursive_basic() -> Result<()> {
+        let temp_dir = TempDir::new()?;
+        let dir = temp_dir.path();
+
+        // Create directory structure
+        fs::create_dir_all(dir.join("subdir"))?;
+
+        // Create test files
+        fs::write(dir.join("01-root.sql"), "")?;
+        fs::write(dir.join("subdir/02-nested.sql"), "")?;
+
+        let files = list_sql_files_recursive(dir, None)?;
+        assert_eq!(files.len(), 2);
+
+        // Should be sorted alphabetically by full path
+        assert!(files[0].ends_with("01-root.sql"));
+        assert!(files[1].ends_with("02-nested.sql"));
+
+        Ok(())
+    }
+
+    #[test]
+    fn test_list_sql_files_recursive_skips_excluded_dirs() -> Result<()> {
+        let temp_dir = TempDir::new()?;
+        let dir = temp_dir.path();
+
+        // Create directories including ones that should be skipped
+        fs::create_dir_all(dir.join("old"))?;
+        fs::create_dir_all(dir.join("backup"))?;
+        fs::create_dir_all(dir.join("archive"))?;
+        fs::create_dir_all(dir.join("features"))?;
+
+        // Create files in each
+        fs::write(dir.join("01-main.sql"), "")?;
+        fs::write(dir.join("old/02-old.sql"), "")?;
+        fs::write(dir.join("backup/03-backup.sql"), "")?;
+        fs::write(dir.join("archive/04-archive.sql"), "")?;
+        fs::write(dir.join("features/05-feature.sql"), "")?;
+
+        let files = list_sql_files_recursive(dir, None)?;
+
+        // Should only include main and features, not old/backup/archive
+        assert_eq!(files.len(), 2);
+
+        let file_names: Vec<&str> = files
+            .iter()
+            .filter_map(|p| p.file_name().and_then(|n| n.to_str()))
+            .collect();
+        assert!(file_names.contains(&"01-main.sql"));
+        assert!(file_names.contains(&"05-feature.sql"));
+        assert!(!file_names.contains(&"02-old.sql"));
+        assert!(!file_names.contains(&"03-backup.sql"));
+        assert!(!file_names.contains(&"04-archive.sql"));
+
+        Ok(())
+    }
+
+    #[test]
+    fn test_list_sql_files_recursive_with_env_filter() -> Result<()> {
+        let temp_dir = TempDir::new()?;
+        let dir = temp_dir.path();
+
+        fs::create_dir_all(dir.join("subdir"))?;
+
+        // Create files with various environments
+        fs::write(dir.join("01-base.sql"), "")?;
+        fs::write(dir.join("02-seed-dev.sql"), "")?;
+        fs::write(dir.join("subdir/03-data-prod.sql"), "")?;
+        fs::write(dir.join("subdir/04-common.sql"), "")?;
+
+        // Filter for dev
+        let dev_files = list_sql_files_recursive(dir, Some("dev"))?;
+        assert_eq!(dev_files.len(), 3); // base, seed-dev, common
+
+        // Filter for prod
+        let prod_files = list_sql_files_recursive(dir, Some("prod"))?;
+        assert_eq!(prod_files.len(), 3); // base, data-prod, common
+
+        Ok(())
+    }
+
+    #[test]
+    fn test_list_sql_files_recursive_empty_dir() -> Result<()> {
+        let temp_dir = TempDir::new()?;
+        let files = list_sql_files_recursive(temp_dir.path(), None)?;
+        assert!(files.is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn test_list_sql_files_recursive_nonexistent_dir() -> Result<()> {
+        let files = list_sql_files_recursive(Path::new("/nonexistent/path"), None)?;
+        assert!(files.is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn test_list_sql_files_recursive_deeply_nested() -> Result<()> {
+        let temp_dir = TempDir::new()?;
+        let dir = temp_dir.path();
+
+        // Create deep nesting
+        fs::create_dir_all(dir.join("a/b/c"))?;
+
+        fs::write(dir.join("01-root.sql"), "")?;
+        fs::write(dir.join("a/02-level1.sql"), "")?;
+        fs::write(dir.join("a/b/03-level2.sql"), "")?;
+        fs::write(dir.join("a/b/c/04-level3.sql"), "")?;
+
+        let files = list_sql_files_recursive(dir, None)?;
+        assert_eq!(files.len(), 4);
+
+        Ok(())
+    }
+
+    #[test]
+    fn test_find_sql_file_recursive_in_root() -> Result<()> {
+        let temp_dir = TempDir::new()?;
+        let dir = temp_dir.path();
+
+        fs::write(dir.join("01-schema.sql"), "")?;
+
+        let found = find_sql_file_recursive(dir, "01")?;
+        assert!(found.is_some());
+        assert!(found.unwrap().ends_with("01-schema.sql"));
+
+        Ok(())
+    }
+
+    #[test]
+    fn test_find_sql_file_recursive_in_subdir() -> Result<()> {
+        let temp_dir = TempDir::new()?;
+        let dir = temp_dir.path();
+
+        fs::create_dir_all(dir.join("features"))?;
+        fs::write(dir.join("features/02-billing.sql"), "")?;
+
+        let found = find_sql_file_recursive(dir, "02")?;
+        assert!(found.is_some());
+        assert!(found.unwrap().ends_with("02-billing.sql"));
+
+        Ok(())
+    }
+
+    #[test]
+    fn test_find_sql_file_recursive_prefers_root() -> Result<()> {
+        let temp_dir = TempDir::new()?;
+        let dir = temp_dir.path();
+
+        // Create same-prefix file in root and subdir
+        fs::create_dir_all(dir.join("subdir"))?;
+        fs::write(dir.join("01-root.sql"), "")?;
+        fs::write(dir.join("subdir/01-nested.sql"), "")?;
+
+        // Should find root first
+        let found = find_sql_file_recursive(dir, "01")?;
+        assert!(found.is_some());
+        assert!(found.unwrap().ends_with("01-root.sql"));
+
+        Ok(())
+    }
+
+    #[test]
+    fn test_find_sql_file_recursive_not_found() -> Result<()> {
+        let temp_dir = TempDir::new()?;
+        let dir = temp_dir.path();
+
+        fs::write(dir.join("01-schema.sql"), "")?;
+
+        let found = find_sql_file_recursive(dir, "99")?;
+        assert!(found.is_none());
+
+        Ok(())
+    }
+
+    #[test]
+    fn test_find_sql_file_recursive_nonexistent_dir() -> Result<()> {
+        let found = find_sql_file_recursive(Path::new("/nonexistent"), "01")?;
+        assert!(found.is_none());
+        Ok(())
+    }
+
+    #[test]
+    fn test_find_sql_file_recursive_by_full_name() -> Result<()> {
+        let temp_dir = TempDir::new()?;
+        let dir = temp_dir.path();
+
+        fs::create_dir_all(dir.join("nested"))?;
+        fs::write(dir.join("nested/my-migration.sql"), "")?;
+
+        let found = find_sql_file_recursive(dir, "my-migration")?;
+        assert!(found.is_some());
+
+        let found = find_sql_file_recursive(dir, "my-migration.sql")?;
+        assert!(found.is_some());
+
+        Ok(())
+    }
+
+    // Note: get_sql_dir and set_sql_dir_override use a OnceLock which can only be set once
+    // per process, making them difficult to test in isolation. The override behavior is
+    // implicitly tested through integration usage. Testing would require either:
+    // 1. Running each test in a separate process
+    // 2. Refactoring to use dependency injection
+    // 3. Using a test-specific reset mechanism
 }

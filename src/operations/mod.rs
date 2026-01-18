@@ -8,6 +8,7 @@ pub mod database;
 pub mod migration;
 pub mod query;
 pub mod seed;
+pub mod tracking;
 
 // Re-export commonly used functions
 pub use database::{clean_db, create_db, drop_db, recreate_db, set_permissions};
