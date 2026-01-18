@@ -2,82 +2,134 @@
 //!
 //! This module handles running database migrations with tracking support.
 
-use anyhow::Result;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
+use std::time::Duration;
+
+use anyhow::Result;
 use tracing::{debug, info, warn};
 
-use crate::connection::{log_env_diagnostics, new_db_pool, Db};
+use crate::connection::{log_env_diagnostics, new_db_pool_with_options, Db};
+use crate::error::SqlerError;
 use crate::file_utils::{
     find_down_migration, find_sql_file_recursive, get_migration_base_name, get_sql_dir,
     list_sql_files_recursive,
 };
 use crate::operations::common::{execute_sql_file, execute_sql_file_in_transaction, preview_sql_file};
 use crate::operations::tracking::{
-    calculate_checksum, delete_migration_record, ensure_tracking_table, get_applied_migrations,
-    get_applied_migrations_ordered, get_migration_status, get_relative_migration_path,
-    record_migration, record_migration_in_transaction, update_migration_checksum, MigrationRecord,
-    MigrationStatus,
+    acquire_migration_lock, calculate_checksum, delete_migration_record, ensure_tracking_table,
+    get_applied_migrations, get_applied_migrations_ordered, get_migration_status,
+    get_relative_migration_path, record_migration, record_migration_in_transaction,
+    release_migration_lock, update_migration_checksum, MigrationRecord, MigrationStatus,
 };
 
 /// Run migrations (all or specific file) with tracking support
+#[allow(clippy::too_many_arguments)]
 pub async fn migrate(
     db_url: &str,
     filename: Option<String>,
     force: bool,
     status: bool,
     transaction: bool,
+    no_lock: bool,
+    lock_timeout: Option<u64>,
+    connect_timeout: Option<Duration>,
+    statement_timeout: Option<Duration>,
     dry_run: bool,
     verbose: bool,
-) -> Result<()> {
-    let sql_dir = get_sql_dir()?;
+    json: bool,
+) -> Result<(), SqlerError> {
+    let sql_dir = get_sql_dir().map_err(SqlerError::from)?;
     let migrations_dir = sql_dir.join("migrations");
 
     if !migrations_dir.exists() {
-        return Err(anyhow::anyhow!(
+        return Err(SqlerError::execution(format!(
             "Migrations directory not found: {}",
             migrations_dir.display()
-        ));
+        )));
     }
 
     // For dry-run, we still need to connect to check migration status
     // (unless we're just listing files without tracking info)
-    let db = match new_db_pool(db_url, 5).await {
+    let db = match new_db_pool_with_options(db_url, 5, connect_timeout, statement_timeout).await {
         Ok(pool) => pool,
         Err(e) => {
             log_env_diagnostics();
-            return Err(anyhow::anyhow!(
-                "Failed to connect to database for migrations: {}",
-                e
-            ));
+            return Err(e);
         }
     };
 
+    // Acquire advisory lock (unless --no-lock)
+    if !no_lock && !dry_run && !status {
+        let lock_timeout = lock_timeout.map(Duration::from_secs);
+        acquire_migration_lock(&db, lock_timeout).await?;
+    }
+
+    // Use a helper to ensure lock is released on all exit paths
+    let result = migrate_inner(
+        &db,
+        &migrations_dir,
+        filename,
+        force,
+        status,
+        transaction,
+        dry_run,
+        verbose,
+        json,
+    )
+    .await;
+
+    // Release lock if we acquired it
+    if !no_lock && !dry_run && !status {
+        let _ = release_migration_lock(&db).await; // Best effort
+    }
+
+    result
+}
+
+/// Inner migration logic (separated to ensure lock release)
+#[allow(clippy::too_many_arguments)]
+async fn migrate_inner(
+    db: &Db,
+    migrations_dir: &Path,
+    filename: Option<String>,
+    force: bool,
+    status: bool,
+    transaction: bool,
+    dry_run: bool,
+    verbose: bool,
+    json: bool,
+) -> Result<(), SqlerError> {
     // Ensure tracking table exists
-    ensure_tracking_table(&db).await?;
+    ensure_tracking_table(db).await.map_err(SqlerError::from)?;
 
     // Handle --status mode
     if status {
-        return show_migration_status(&db, &migrations_dir).await;
+        // In JSON mode, skip the human-readable status output
+        // The main handler will output JSON
+        if json {
+            return Ok(());
+        }
+        return show_migration_status(db, migrations_dir).await;
     }
 
     // Validate --force usage
     if force && filename.is_none() {
-        return Err(anyhow::anyhow!(
+        return Err(SqlerError::execution(
             "--force requires a specific migration pattern to avoid accidentally re-running all migrations"
         ));
     }
 
     // Validate --force with --dry-run
     if force && dry_run {
-        return Err(anyhow::anyhow!(
+        return Err(SqlerError::execution(
             "--force and --dry-run cannot be used together"
         ));
     }
 
     // Validate --transaction with --force
     if transaction && force {
-        return Err(anyhow::anyhow!(
+        return Err(SqlerError::execution(
             "--transaction and --force cannot be used together"
         ));
     }
@@ -85,13 +137,13 @@ pub async fn migrate(
     let migration_files: Vec<PathBuf> = if let Some(ref pattern) = filename {
         // Run specific migration (now with recursive search)
         debug!("Looking for migration matching pattern: {}", pattern);
-        match find_sql_file_recursive(&migrations_dir, pattern)? {
+        match find_sql_file_recursive(migrations_dir, pattern).map_err(SqlerError::from)? {
             Some(file) => vec![file],
             None => {
-                return Err(anyhow::anyhow!(
+                return Err(SqlerError::execution(format!(
                     "Migration file not found matching pattern: {}",
                     pattern
-                ))
+                )))
             }
         }
     } else {
@@ -101,7 +153,7 @@ pub async fn migrate(
         } else {
             info!("Checking migrations...");
         }
-        list_sql_files_recursive(&migrations_dir, None)?
+        list_sql_files_recursive(migrations_dir, None).map_err(SqlerError::from)?
     };
 
     if migration_files.is_empty() {
@@ -115,10 +167,12 @@ pub async fn migrate(
     let mut modified_count = 0;
 
     for migration_file in migration_files {
-        let relative_path = get_relative_migration_path(&migrations_dir, &migration_file);
-        let checksum = calculate_checksum(&migration_file)?;
+        let relative_path = get_relative_migration_path(migrations_dir, &migration_file);
+        let checksum = calculate_checksum(&migration_file).map_err(SqlerError::from)?;
 
-        let migration_status = get_migration_status(&db, &relative_path, &checksum).await?;
+        let migration_status = get_migration_status(db, &relative_path, &checksum)
+            .await
+            .map_err(SqlerError::from)?;
 
         match migration_status {
             MigrationStatus::Pending => {
@@ -134,8 +188,12 @@ pub async fn migrate(
             } => {
                 if force {
                     info!("Force re-running modified migration: {}", relative_path);
-                    execute_sql_file(&db, &migration_file).await?;
-                    update_migration_checksum(&db, &relative_path, &new_checksum).await?;
+                    execute_sql_file(db, &migration_file)
+                        .await
+                        .map_err(SqlerError::from)?;
+                    update_migration_checksum(db, &relative_path, &new_checksum)
+                        .await
+                        .map_err(SqlerError::from)?;
                     debug!("Successfully re-applied migration: {}", relative_path);
                 } else {
                     warn!(
@@ -159,7 +217,7 @@ pub async fn migrate(
         for (file, relative_path, _) in &pending {
             info!("[DRY-RUN] Would apply: {}", relative_path);
             if verbose {
-                preview_sql_file(file, verbose)?;
+                preview_sql_file(file, verbose).map_err(SqlerError::from)?;
             }
         }
         if !pending.is_empty() {
@@ -186,16 +244,20 @@ pub async fn migrate(
             pending.len(),
             if pending.len() == 1 { "" } else { "s" }
         );
-        let mut tx = db.begin().await?;
+        let mut tx = db.begin().await.map_err(SqlerError::from)?;
 
         for (file, relative_path, checksum) in &pending {
             info!("  Running: {}", relative_path);
-            execute_sql_file_in_transaction(&mut tx, file).await?;
-            record_migration_in_transaction(&mut tx, relative_path, checksum).await?;
+            execute_sql_file_in_transaction(&mut tx, file)
+                .await
+                .map_err(SqlerError::from)?;
+            record_migration_in_transaction(&mut tx, relative_path, checksum)
+                .await
+                .map_err(SqlerError::from)?;
             debug!("  Completed: {}", relative_path);
         }
 
-        tx.commit().await?;
+        tx.commit().await.map_err(SqlerError::from)?;
         info!("Transaction committed successfully");
         pending.len()
     } else {
@@ -203,8 +265,10 @@ pub async fn migrate(
         let mut count = 0;
         for (file, relative_path, checksum) in &pending {
             info!("Running migration: {}", relative_path);
-            execute_sql_file(&db, file).await?;
-            record_migration(&db, relative_path, checksum).await?;
+            execute_sql_file(db, file).await.map_err(SqlerError::from)?;
+            record_migration(db, relative_path, checksum)
+                .await
+                .map_err(SqlerError::from)?;
             debug!("Successfully completed migration: {}", relative_path);
             count += 1;
         }
@@ -232,9 +296,9 @@ pub async fn migrate(
 }
 
 /// Display migration status without executing
-async fn show_migration_status(db: &Db, migrations_dir: &Path) -> Result<()> {
-    let applied = get_applied_migrations(db).await?;
-    let files = list_sql_files_recursive(migrations_dir, None)?;
+async fn show_migration_status(db: &Db, migrations_dir: &Path) -> Result<(), SqlerError> {
+    let applied = get_applied_migrations(db).await.map_err(SqlerError::from)?;
+    let files = list_sql_files_recursive(migrations_dir, None).map_err(SqlerError::from)?;
 
     // Build a map of applied migrations
     let applied_map: HashMap<String, MigrationRecord> = applied
@@ -252,7 +316,7 @@ async fn show_migration_status(db: &Db, migrations_dir: &Path) -> Result<()> {
 
     for file in &files {
         let relative_path = get_relative_migration_path(migrations_dir, file);
-        let checksum = calculate_checksum(file)?;
+        let checksum = calculate_checksum(file).map_err(SqlerError::from)?;
         let has_down = find_down_migration(file).is_some();
         let rollback_indicator = if has_down {
             with_rollback_count += 1;
@@ -316,71 +380,94 @@ async fn show_migration_status(db: &Db, migrations_dir: &Path) -> Result<()> {
 ///
 /// Rolls back migrations in reverse order of application (most recent first).
 /// Each rolled-back migration has its tracking record deleted, making it "pending" again.
+#[allow(clippy::too_many_arguments)]
 pub async fn migrate_down(
     db_url: &str,
     count: Option<usize>,
     to_pattern: Option<String>,
+    no_lock: bool,
+    lock_timeout: Option<u64>,
+    connect_timeout: Option<Duration>,
+    statement_timeout: Option<Duration>,
     dry_run: bool,
     verbose: bool,
-) -> Result<()> {
-    let sql_dir = get_sql_dir()?;
+) -> Result<(), SqlerError> {
+    let sql_dir = get_sql_dir().map_err(SqlerError::from)?;
     let migrations_dir = sql_dir.join("migrations");
 
     if !migrations_dir.exists() {
-        return Err(anyhow::anyhow!(
+        return Err(SqlerError::execution(format!(
             "Migrations directory not found: {}",
             migrations_dir.display()
-        ));
+        )));
     }
 
-    let db = match new_db_pool(db_url, 5).await {
+    let db = match new_db_pool_with_options(db_url, 5, connect_timeout, statement_timeout).await {
         Ok(pool) => pool,
         Err(e) => {
             log_env_diagnostics();
-            return Err(anyhow::anyhow!(
-                "Failed to connect to database for rollback: {}",
-                e
-            ));
+            return Err(e);
         }
     };
 
+    // Acquire advisory lock (unless --no-lock)
+    if !no_lock && !dry_run {
+        let lock_timeout = lock_timeout.map(Duration::from_secs);
+        acquire_migration_lock(&db, lock_timeout).await?;
+    }
+
     // Ensure tracking table exists
-    ensure_tracking_table(&db).await?;
+    ensure_tracking_table(&db).await.map_err(SqlerError::from)?;
 
     // Get applied migrations in reverse order (most recent first)
-    let applied = get_applied_migrations_ordered(&db).await?;
+    let applied = get_applied_migrations_ordered(&db)
+        .await
+        .map_err(SqlerError::from)?;
 
     if applied.is_empty() {
-        return Err(anyhow::anyhow!("No migrations to roll back"));
+        // Release lock before returning
+        if !no_lock && !dry_run {
+            let _ = release_migration_lock(&db).await;
+        }
+        return Err(SqlerError::execution("No migrations to roll back"));
     }
 
     // Determine which migrations to roll back
     let migrations_to_rollback: Vec<&MigrationRecord> = if let Some(ref pattern) = to_pattern {
         // Roll back to specific migration (exclusive)
-        let target_idx = find_migration_by_pattern(&applied, pattern)?;
+        let target_idx = find_migration_by_pattern(&applied, pattern).map_err(SqlerError::from)?;
         // Roll back all migrations before the target (indexes 0 to target_idx-1)
         if target_idx == 0 {
-            return Err(anyhow::anyhow!(
+            if !no_lock && !dry_run {
+                let _ = release_migration_lock(&db).await;
+            }
+            return Err(SqlerError::execution(format!(
                 "Migration '{}' is the most recently applied - nothing to roll back",
                 applied[0].filename
-            ));
+            )));
         }
         applied[..target_idx].iter().collect()
     } else {
         // Roll back N migrations (default: 1)
         let n = count.unwrap_or(1);
         if n > applied.len() {
-            return Err(anyhow::anyhow!(
+            if !no_lock && !dry_run {
+                let _ = release_migration_lock(&db).await;
+            }
+            return Err(SqlerError::execution(format!(
                 "Cannot roll back {} migrations, only {} are applied",
                 n,
                 applied.len()
-            ));
+            )));
         }
         applied[..n].iter().collect()
     };
 
     if migrations_to_rollback.is_empty() {
         info!("No migrations to roll back");
+        if !no_lock && !dry_run {
+            let _ = release_migration_lock(&db).await;
+        }
         return Ok(());
     }
 
@@ -400,7 +487,8 @@ pub async fn migrate_down(
 
     for (idx, record) in migrations_to_rollback.iter().enumerate() {
         // Find the up migration file to locate the down file
-        let up_file = find_up_migration_file(&migrations_dir, &record.filename)?;
+        let up_file =
+            find_up_migration_file(&migrations_dir, &record.filename).map_err(SqlerError::from)?;
         let down_file = find_down_migration(&up_file);
 
         match down_file {
@@ -414,22 +502,29 @@ pub async fn migrate_down(
                         down_relative
                     );
                     if verbose {
-                        preview_sql_file(&down_path, verbose)?;
+                        preview_sql_file(&down_path, verbose).map_err(SqlerError::from)?;
                     }
                 } else {
                     info!("Rolling back: {}", record.filename);
-                    execute_sql_file(&db, &down_path).await?;
-                    delete_migration_record(&db, &record.filename).await?;
+                    execute_sql_file(&db, &down_path)
+                        .await
+                        .map_err(SqlerError::from)?;
+                    delete_migration_record(&db, &record.filename)
+                        .await
+                        .map_err(SqlerError::from)?;
                     debug!("Successfully rolled back: {}", record.filename);
                     rolled_back_count += 1;
                 }
             }
             None => {
-                return Err(anyhow::anyhow!(
+                if !no_lock && !dry_run {
+                    let _ = release_migration_lock(&db).await;
+                }
+                return Err(SqlerError::execution(format!(
                     "Migration '{}' has no rollback file. Expected: {}.down.sql",
                     record.filename,
                     get_migration_base_name(&up_file)
-                ));
+                )));
             }
         }
     }
@@ -440,6 +535,11 @@ pub async fn migrate_down(
             rolled_back_count,
             if rolled_back_count == 1 { "" } else { "s" }
         );
+    }
+
+    // Release lock
+    if !no_lock && !dry_run {
+        let _ = release_migration_lock(&db).await;
     }
 
     Ok(())

@@ -8,6 +8,15 @@ use std::path::PathBuf;
 #[derive(Parser)]
 #[command(name = "sqler")]
 #[command(author, version, about, long_about = None)]
+#[command(after_help = "\
+EXIT CODES:
+    0  Success
+    1  Execution error (SQL syntax, constraint violation, configuration)
+    2  Connection error (network, authentication - may be retryable)
+    3  Lock contention (another migration is running)
+    4  Modified migration (file changed after being applied)
+    5  Timeout exceeded
+")]
 pub struct Cli {
     /// Database URL for app operations
     #[arg(long, global = true, env = "DATABASE_URL")]
@@ -33,6 +42,22 @@ pub struct Cli {
     /// Preview operations without executing (shows files; with --verbose shows SQL statements)
     #[arg(long, global = true)]
     pub dry_run: bool,
+
+    /// Output results as JSON (for CI/CD integration)
+    #[arg(long, global = true)]
+    pub json: bool,
+
+    /// Overall command timeout in seconds
+    #[arg(long, global = true, value_name = "SECONDS")]
+    pub timeout: Option<u64>,
+
+    /// Database connection timeout in seconds (default: 30)
+    #[arg(long, global = true, value_name = "SECONDS")]
+    pub connect_timeout: Option<u64>,
+
+    /// Per-statement timeout in seconds (for long-running DDL)
+    #[arg(long, global = true, value_name = "SECONDS")]
+    pub statement_timeout: Option<u64>,
 
     #[command(subcommand)]
     pub command: Commands,
@@ -116,6 +141,14 @@ pub struct MigrateArgs {
     /// Wrap all migrations in a single transaction (all-or-nothing)
     #[arg(long, short = 't')]
     pub transaction: bool,
+
+    /// Skip advisory locking (use if locking causes issues in your environment)
+    #[arg(long)]
+    pub no_lock: bool,
+
+    /// Timeout for acquiring migration lock in seconds (default: 30)
+    #[arg(long, value_name = "SECONDS")]
+    pub lock_timeout: Option<u64>,
 
     #[command(subcommand)]
     pub command: Option<MigrateCommand>,

@@ -2,9 +2,16 @@
 //!
 //! This module handles database connection configuration and pooling.
 
+use std::time::Duration;
+
 use sqlx::{postgres::PgPoolOptions, Pool, Postgres};
 
+use crate::error::SqlerError;
+
 pub type Db = Pool<Postgres>;
+
+/// Default connection timeout in seconds
+pub const DEFAULT_CONNECT_TIMEOUT_SECS: u64 = 30;
 
 /// Log diagnostic information about database environment variables
 pub fn log_env_diagnostics() {
@@ -27,28 +34,70 @@ pub fn log_env_diagnostics() {
 }
 
 /// Create a new database connection pool with the specified max connections
+///
+/// This is the legacy function for backwards compatibility.
+/// Prefer `new_db_pool_with_options` for new code.
 pub async fn new_db_pool(db_con_url: &str, max_connections: u32) -> Result<Db, sqlx::Error> {
+    new_db_pool_with_options(db_con_url, max_connections, None, None)
+        .await
+        .map_err(|e| sqlx::Error::Configuration(e.to_string().into()))
+}
+
+/// Create a new database connection pool with configurable timeouts
+///
+/// # Arguments
+/// * `db_con_url` - Database connection URL
+/// * `max_connections` - Maximum number of connections in the pool
+/// * `connect_timeout` - Optional connection timeout (defaults to 30 seconds)
+/// * `statement_timeout` - Optional per-statement timeout (set via SET statement_timeout)
+pub async fn new_db_pool_with_options(
+    db_con_url: &str,
+    max_connections: u32,
+    connect_timeout: Option<Duration>,
+    statement_timeout: Option<Duration>,
+) -> Result<Db, SqlerError> {
+    let timeout = connect_timeout.unwrap_or(Duration::from_secs(DEFAULT_CONNECT_TIMEOUT_SECS));
+
     tracing::debug!(
-        "Creating database connection pool with {} max connections",
-        max_connections
+        "Creating database connection pool with {} max connections, {}s connect timeout",
+        max_connections,
+        timeout.as_secs()
     );
     tracing::trace!("Connecting to database: {}", mask_password(db_con_url));
 
-    match PgPoolOptions::new()
+    let pool = PgPoolOptions::new()
         .max_connections(max_connections)
+        .acquire_timeout(timeout)
         .connect(db_con_url)
         .await
-    {
-        Ok(pool) => {
-            tracing::debug!("Successfully created database connection pool");
-            Ok(pool)
-        }
-        Err(e) => {
+        .map_err(|e| {
             tracing::error!("Failed to create database connection pool: {}", e);
             tracing::debug!("Connection URL was: {}", mask_password(db_con_url));
-            Err(e)
-        }
+            SqlerError::connection_with_source(
+                format!("Failed to connect to database: {}", e),
+                e.into(),
+            )
+        })?;
+
+    tracing::debug!("Successfully created database connection pool");
+
+    // Set statement timeout if specified
+    if let Some(stmt_timeout) = statement_timeout {
+        let timeout_ms = stmt_timeout.as_millis();
+        tracing::debug!("Setting statement timeout to {}ms", timeout_ms);
+
+        sqlx::query(&format!("SET statement_timeout = {}", timeout_ms))
+            .execute(&pool)
+            .await
+            .map_err(|e| {
+                SqlerError::execution_with_source(
+                    format!("Failed to set statement timeout: {}", e),
+                    e.into(),
+                )
+            })?;
     }
+
+    Ok(pool)
 }
 
 /// Mask passwords in database URLs for safe logging

@@ -1,12 +1,24 @@
 //! Migration tracking database operations
 //!
-//! This module manages the `_sqler_migrations` table for tracking applied migrations.
+//! This module manages the `_sqler_migrations` table for tracking applied migrations,
+//! as well as advisory locking for concurrent migration protection.
+
+use std::path::Path;
+use std::time::Duration;
 
 use anyhow::{Context, Result};
 use sqlx::types::chrono::{DateTime, Utc};
-use std::path::Path;
 
 use crate::connection::Db;
+use crate::error::SqlerError;
+
+/// Advisory lock ID for sqler migrations
+/// Derived from "sqler_mi" as hex bytes (first 8 bytes)
+/// This ensures all sqler instances use the same lock for a given database
+pub const SQLER_LOCK_ID: i64 = 0x7371_6c65_725f_6d69;
+
+/// Default lock timeout in seconds
+pub const DEFAULT_LOCK_TIMEOUT_SECS: u64 = 30;
 
 /// Represents a tracked migration record from the database
 #[derive(Debug, Clone)]
@@ -30,6 +42,92 @@ pub enum MigrationStatus {
         new_checksum: String,
     },
 }
+
+// ============================================================================
+// Advisory Locking
+// ============================================================================
+
+/// Acquire an advisory lock for migration operations
+///
+/// Uses PostgreSQL advisory locks to prevent concurrent migrations.
+/// The lock is session-scoped and automatically released when the connection closes.
+///
+/// # Arguments
+/// * `db` - Database connection pool
+/// * `timeout` - Optional timeout for lock acquisition (default: 30 seconds)
+///
+/// # Returns
+/// * `Ok(())` - Lock acquired successfully
+/// * `Err(SqlerError::LockContention)` - Another migration is running
+pub async fn acquire_migration_lock(
+    db: &Db,
+    timeout: Option<Duration>,
+) -> Result<(), SqlerError> {
+    let timeout = timeout.unwrap_or(Duration::from_secs(DEFAULT_LOCK_TIMEOUT_SECS));
+    let start = std::time::Instant::now();
+    let poll_interval = Duration::from_millis(100);
+
+    tracing::debug!(
+        "Attempting to acquire migration lock (timeout: {}s)",
+        timeout.as_secs()
+    );
+
+    loop {
+        // Try to acquire the lock without blocking
+        let result: (bool,) = sqlx::query_as("SELECT pg_try_advisory_lock($1)")
+            .bind(SQLER_LOCK_ID)
+            .fetch_one(db)
+            .await
+            .map_err(|e| {
+                SqlerError::execution_with_source(
+                    format!("Failed to check advisory lock: {}", e),
+                    e.into(),
+                )
+            })?;
+
+        if result.0 {
+            tracing::debug!("Migration lock acquired");
+            return Ok(());
+        }
+
+        // Check if we've exceeded the timeout
+        if start.elapsed() >= timeout {
+            return Err(SqlerError::lock_contention(format!(
+                "Could not acquire migration lock within {} seconds. Another sqler migrate may be running.",
+                timeout.as_secs()
+            )));
+        }
+
+        // Wait a bit before trying again
+        tracing::trace!("Lock not available, waiting {}ms", poll_interval.as_millis());
+        tokio::time::sleep(poll_interval).await;
+    }
+}
+
+/// Release the advisory lock for migration operations
+///
+/// This is called automatically when the connection closes, but explicit
+/// release is preferred for clarity and immediate availability.
+pub async fn release_migration_lock(db: &Db) -> Result<(), SqlerError> {
+    tracing::debug!("Releasing migration lock");
+
+    sqlx::query("SELECT pg_advisory_unlock($1)")
+        .bind(SQLER_LOCK_ID)
+        .execute(db)
+        .await
+        .map_err(|e| {
+            SqlerError::execution_with_source(
+                format!("Failed to release advisory lock: {}", e),
+                e.into(),
+            )
+        })?;
+
+    Ok(())
+}
+
+// ============================================================================
+// Tracking Table Management
+// ============================================================================
 
 /// Ensures the tracking table exists, creating it if necessary
 pub async fn ensure_tracking_table(db: &Db) -> Result<()> {
