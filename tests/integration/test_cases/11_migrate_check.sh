@@ -79,7 +79,9 @@ setup_fresh_db
 sqler_cmd migrate >/dev/null 2>&1
 exit_code=0
 output=$("$SQLER_BIN" --sql-dir "$TEST_SQL_DIR" --json migrate --check 2>/dev/null) || exit_code=$?
+doc_count=$(echo "$output" | jq -s 'length' 2>/dev/null)
 if [ "$exit_code" -eq 0 ] &&
+    [ "$doc_count" = "1" ] &&
     echo "$output" | jq -e '
         .status == "ok" and
         (.migrations | length == 3) and
@@ -103,7 +105,9 @@ cp -R "$TEST_SQL_DIR/." "$TMP_SQL_DIR/"
 printf '%s\n' 'SELECT 1;' >"$TMP_SQL_DIR/migrations/04-new.sql"
 exit_code=0
 output=$("$SQLER_BIN" --sql-dir "$TMP_SQL_DIR" --json migrate --check 2>/dev/null) || exit_code=$?
+doc_count=$(echo "$output" | jq -s 'length' 2>/dev/null)
 if [ "$exit_code" -eq 4 ] &&
+    [ "$doc_count" = "1" ] &&
     echo "$output" | jq -e '
         .status == "error" and
         .error.code == 4 and
