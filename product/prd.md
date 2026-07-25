@@ -4,7 +4,7 @@
 
 sqler is a Rust CLI tool for managing PostgreSQL (and eventually SQLite) database lifecycles through direct SQL file execution.
 
-## Current Features (v5.0.0)
+## Current Features (v4.1.0)
 
 ### Database Lifecycle Commands
 
@@ -23,6 +23,7 @@ sqler is a Rust CLI tool for managing PostgreSQL (and eventually SQLite) databas
 | `migrate` | Run pending migrations from `sql/migrations/` |
 | `migrate <pattern>` | Run specific pending migration by number or name |
 | `migrate --status` | Show migration status without running |
+| `migrate --check` | Fail-closed, read-only verification that migration files and the tracking ledger match exactly |
 | `migrate --force <pattern>` | Re-run a specific migration (even if already applied) |
 | `migrate --transaction` | Run all migrations in a single transaction (all-or-nothing) |
 | `migrate down` | Roll back the most recently applied migration |
@@ -38,6 +39,11 @@ sqler is a Rust CLI tool for managing PostgreSQL (and eventually SQLite) databas
 - Pattern matching: `01`, `01-create`, `create-schema.sql` all work
 - Alphabetical ordering ensures consistent execution
 - Skips `old/`, `backup/`, `archive/` directories
+- `migrate --check` classifies every forward migration as `applied`, `pending`, `modified`, or `missing` (a ledger row with no corresponding file)
+- Check mode never executes migrations, creates the tracking table, or acquires the advisory lock
+- Check mode exits 0 only for an exact match and exits 4 for drift, including an absent tracking table
+- `--json migrate --check` returns one document with `status`, `migrations`, `timing`, and numeric `summary.applied`, `summary.pending`, `summary.modified`, and `summary.missing` fields; drift also includes a `migration_drift` error
+- `--check` is incompatible with a migration pattern, `--force`, `--status`, `--transaction`, `--dry-run`, and `migrate down`
 
 **Rollback Support:**
 - Convention: `.down.sql` files alongside migrations (e.g., `01-users.down.sql`)
@@ -93,6 +99,7 @@ sqler is a Rust CLI tool for managing PostgreSQL (and eventually SQLite) databas
 | `--sql-dir` | `SQLER_DIR` | Override SQL files location |
 | `--verbose` | | Enable detailed logging |
 | `--dry-run` | | Preview operations without executing |
+| `--json` | | Emit structured JSON for automation |
 
 ### Dry Run Mode
 
@@ -132,7 +139,8 @@ The `--dry-run` flag allows previewing operations without executing them:
    - Exit 1: Migration execution error (SQL syntax, constraint violation)
    - Exit 2: Connection error (network, auth - may be retryable)
    - Exit 3: Lock contention (another migration running)
-   - Exit 4: Modified migration detected (needs --force or investigation)
+   - Exit 4: Migration drift (modified migration, or `--check` found pending, modified, or missing migrations)
+   - Exit 5: Overall command timeout
 
 ### P2: Nice to Have
 

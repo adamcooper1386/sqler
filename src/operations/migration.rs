@@ -2,7 +2,7 @@
 //!
 //! This module handles running database migrations with tracking support.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
@@ -22,6 +22,168 @@ use crate::operations::tracking::{
     get_relative_migration_path, record_migration, record_migration_in_transaction,
     release_migration_lock, update_migration_checksum, MigrationRecord, MigrationStatus,
 };
+use crate::output::{MigrationInfo, MigrationState};
+
+/// Complete comparison of migration files on disk with the tracking ledger.
+#[derive(Debug)]
+pub struct CheckReport {
+    pub migrations: Vec<MigrationInfo>,
+    pub applied: usize,
+    pub pending: usize,
+    pub modified: usize,
+    pub missing: usize,
+    pub passed: bool,
+    pub failure_message: Option<String>,
+}
+
+/// Classify migration files and ledger rows without performing any I/O.
+pub fn classify_check(
+    disk: &[(String, String)],
+    ledger: Option<&[MigrationRecord]>,
+) -> CheckReport {
+    let table_exists = ledger.is_some();
+    let ledger_map: HashMap<&str, &MigrationRecord> = ledger
+        .unwrap_or_default()
+        .iter()
+        .map(|record| (record.filename.as_str(), record))
+        .collect();
+    let disk_filenames: HashSet<&str> =
+        disk.iter().map(|(filename, _)| filename.as_str()).collect();
+
+    let mut migrations = Vec::with_capacity(disk.len() + ledger_map.len());
+    let mut applied = 0;
+    let mut pending = 0;
+    let mut modified = 0;
+    let mut missing = 0;
+
+    for (filename, checksum) in disk {
+        let (state, applied_at) = match ledger_map.get(filename.as_str()) {
+            Some(record) if record.checksum == *checksum => {
+                applied += 1;
+                (
+                    MigrationState::Applied,
+                    Some(record.applied_at.to_rfc3339()),
+                )
+            }
+            Some(record) => {
+                modified += 1;
+                (
+                    MigrationState::Modified,
+                    Some(record.applied_at.to_rfc3339()),
+                )
+            }
+            None => {
+                pending += 1;
+                (MigrationState::Pending, None)
+            }
+        };
+
+        migrations.push(MigrationInfo {
+            filename: filename.clone(),
+            state,
+            checksum: checksum.clone(),
+            applied_at,
+            has_rollback: None,
+            duration_ms: None,
+        });
+    }
+
+    if let Some(records) = ledger {
+        for record in records {
+            if !disk_filenames.contains(record.filename.as_str()) {
+                missing += 1;
+                migrations.push(MigrationInfo {
+                    filename: record.filename.clone(),
+                    state: MigrationState::Missing,
+                    checksum: record.checksum.clone(),
+                    applied_at: Some(record.applied_at.to_rfc3339()),
+                    has_rollback: None,
+                    duration_ms: None,
+                });
+            }
+        }
+    }
+
+    let passed = table_exists && pending == 0 && modified == 0 && missing == 0;
+    let failure_message = if !table_exists {
+        Some("The _sqler_migrations tracking table does not exist".to_string())
+    } else if passed {
+        None
+    } else {
+        Some(format!(
+            "{} pending, {} modified, {} missing",
+            pending, modified, missing
+        ))
+    };
+
+    CheckReport {
+        migrations,
+        applied,
+        pending,
+        modified,
+        missing,
+        passed,
+        failure_message,
+    }
+}
+
+/// Verify that forward migration files and tracking rows match exactly.
+///
+/// This operation is strictly read-only: it neither creates the tracking table
+/// nor acquires the migration advisory lock.
+pub async fn migrate_check(
+    db_url: &str,
+    connect_timeout: Option<Duration>,
+    statement_timeout: Option<Duration>,
+) -> Result<CheckReport, SqlerError> {
+    let sql_dir = get_sql_dir().map_err(SqlerError::from)?;
+    let migrations_dir = sql_dir.join("migrations");
+
+    if !migrations_dir.exists() {
+        return Err(SqlerError::execution(format!(
+            "Migrations directory not found: {}",
+            migrations_dir.display()
+        )));
+    }
+
+    let db = match new_db_pool_with_options(db_url, 5, connect_timeout, statement_timeout).await {
+        Ok(pool) => pool,
+        Err(error) => {
+            log_env_diagnostics();
+            return Err(error);
+        }
+    };
+
+    let table_exists: bool =
+        sqlx::query_scalar("SELECT to_regclass('_sqler_migrations') IS NOT NULL")
+            .fetch_one(&db)
+            .await
+            .map_err(SqlerError::from)?;
+
+    let ledger = if table_exists {
+        Some(
+            get_applied_migrations(&db)
+                .await
+                .map_err(SqlerError::from)?,
+        )
+    } else {
+        None
+    };
+
+    let files =
+        list_sql_files_recursive(&migrations_dir, None).map_err(SqlerError::from)?;
+    let disk = files
+        .iter()
+        .map(|file| {
+            Ok((
+                get_relative_migration_path(&migrations_dir, file),
+                calculate_checksum(file).map_err(SqlerError::from)?,
+            ))
+        })
+        .collect::<Result<Vec<_>, SqlerError>>()?;
+
+    Ok(classify_check(&disk, ledger.as_deref()))
+}
 
 /// Run migrations (all or specific file) with tracking support
 #[allow(clippy::too_many_arguments)]
@@ -616,8 +778,84 @@ fn find_up_migration_file(migrations_dir: &Path, tracked_filename: &str) -> Resu
 
 #[cfg(test)]
 mod tests {
+    use super::*;
+    use sqlx::types::chrono::Utc;
     use std::fs;
     use tempfile::TempDir;
+
+    fn record(filename: &str, checksum: &str) -> MigrationRecord {
+        MigrationRecord {
+            id: 1,
+            filename: filename.to_string(),
+            checksum: checksum.to_string(),
+            applied_at: Utc::now(),
+        }
+    }
+
+    #[test]
+    fn classify_check_exact_match_passes() {
+        let disk = vec![("01.sql".to_string(), "same".to_string())];
+        let ledger = vec![record("01.sql", "same")];
+        let report = classify_check(&disk, Some(&ledger));
+
+        assert!(report.passed);
+        assert_eq!(report.applied, 1);
+        assert_eq!(report.pending, 0);
+        assert_eq!(report.modified, 0);
+        assert_eq!(report.missing, 0);
+        assert_eq!(report.migrations[0].state, MigrationState::Applied);
+        assert!(report.migrations[0].applied_at.is_some());
+    }
+
+    #[test]
+    fn classify_check_finds_pending_file() {
+        let disk = vec![("01.sql".to_string(), "checksum".to_string())];
+        let report = classify_check(&disk, Some(&[]));
+
+        assert!(!report.passed);
+        assert_eq!(report.pending, 1);
+        assert_eq!(report.migrations[0].state, MigrationState::Pending);
+    }
+
+    #[test]
+    fn classify_check_finds_modified_checksum() {
+        let disk = vec![("01.sql".to_string(), "current".to_string())];
+        let ledger = vec![record("01.sql", "stored")];
+        let report = classify_check(&disk, Some(&ledger));
+
+        assert!(!report.passed);
+        assert_eq!(report.modified, 1);
+        assert_eq!(report.migrations[0].state, MigrationState::Modified);
+        assert_eq!(report.migrations[0].checksum, "current");
+    }
+
+    #[test]
+    fn classify_check_finds_ledger_only_migration() {
+        let ledger = vec![record("deleted.sql", "stored")];
+        let report = classify_check(&[], Some(&ledger));
+
+        assert!(!report.passed);
+        assert_eq!(report.missing, 1);
+        assert_eq!(report.migrations[0].state, MigrationState::Missing);
+        assert_eq!(report.migrations[0].checksum, "stored");
+    }
+
+    #[test]
+    fn classify_check_absent_table_marks_all_files_pending() {
+        let disk = vec![
+            ("01.sql".to_string(), "one".to_string()),
+            ("02.sql".to_string(), "two".to_string()),
+        ];
+        let report = classify_check(&disk, None);
+
+        assert!(!report.passed);
+        assert_eq!(report.pending, 2);
+        assert_eq!(report.missing, 0);
+        assert!(report
+            .failure_message
+            .as_deref()
+            .is_some_and(|message| message.contains("_sqler_migrations")));
+    }
 
     #[test]
     fn test_migrate_validates_directory() {

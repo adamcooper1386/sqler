@@ -73,6 +73,8 @@ pub enum MigrationState {
     Applied,
     /// Applied but file has changed
     Modified,
+    /// Applied migration whose file is absent from disk
+    Missing,
     /// Skipped (already applied, no action taken)
     Skipped,
     /// Just applied in this run
@@ -143,6 +145,10 @@ pub struct SummaryInfo {
     /// Number of migrations pending
     #[serde(skip_serializing_if = "Option::is_none")]
     pub pending: Option<usize>,
+
+    /// Number of ledger migrations missing from disk
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub missing: Option<usize>,
 
     /// Number of migrations rolled back
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -267,6 +273,7 @@ mod tests {
             skipped: None,
             modified: Some(1),
             pending: None,
+            missing: None,
             rolled_back: None,
         };
 
@@ -275,5 +282,31 @@ mod tests {
         assert!(json.contains(r#""modified":1"#));
         assert!(!json.contains("skipped"));
         assert!(!json.contains("pending"));
+    }
+
+    #[test]
+    fn test_check_output_serializes_missing_and_all_summary_counts() {
+        let output = JsonOutput::success()
+            .with_migrations(vec![MigrationInfo {
+                filename: "deleted.sql".to_string(),
+                state: MigrationState::Missing,
+                checksum: "ledger-checksum".to_string(),
+                applied_at: Some("2026-01-01T00:00:00+00:00".to_string()),
+                has_rollback: None,
+                duration_ms: None,
+            }])
+            .with_summary(SummaryInfo {
+                applied: Some(0),
+                pending: Some(0),
+                modified: Some(0),
+                missing: Some(1),
+                ..SummaryInfo::default()
+            });
+
+        let value = serde_json::to_value(output).unwrap();
+        assert_eq!(value["migrations"][0]["state"], "missing");
+        for key in ["applied", "pending", "modified", "missing"] {
+            assert!(value["summary"][key].is_number(), "missing key: {key}");
+        }
     }
 }

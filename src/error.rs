@@ -12,6 +12,7 @@ pub mod exit_codes {
     pub const CONNECTION: i32 = 2;
     pub const LOCK_CONTENTION: i32 = 3;
     pub const MODIFIED_MIGRATION: i32 = 4;
+    pub const MIGRATION_DRIFT: i32 = 4;
     pub const TIMEOUT: i32 = 5;
 }
 
@@ -42,6 +43,10 @@ pub enum SqlerError {
     #[error("{message}")]
     ModifiedMigration { message: String, filename: String },
 
+    /// Migration files and the tracking ledger do not match
+    #[error("{message}")]
+    MigrationDrift { message: String },
+
     /// Operation timeout exceeded
     #[error("{message}")]
     Timeout { message: String },
@@ -55,6 +60,7 @@ impl SqlerError {
             SqlerError::Connection { .. } => exit_codes::CONNECTION,
             SqlerError::LockContention { .. } => exit_codes::LOCK_CONTENTION,
             SqlerError::ModifiedMigration { .. } => exit_codes::MODIFIED_MIGRATION,
+            SqlerError::MigrationDrift { .. } => exit_codes::MIGRATION_DRIFT,
             SqlerError::Timeout { .. } => exit_codes::TIMEOUT,
         }
     }
@@ -66,6 +72,7 @@ impl SqlerError {
             SqlerError::Connection { .. } => "connection",
             SqlerError::LockContention { .. } => "lock_contention",
             SqlerError::ModifiedMigration { .. } => "modified_migration",
+            SqlerError::MigrationDrift { .. } => "migration_drift",
             SqlerError::Timeout { .. } => "timeout",
         }
     }
@@ -114,6 +121,13 @@ impl SqlerError {
         SqlerError::ModifiedMigration {
             message: message.into(),
             filename: filename.into(),
+        }
+    }
+
+    /// Create a migration drift error
+    pub fn migration_drift(message: impl Into<String>) -> Self {
+        SqlerError::MigrationDrift {
+            message: message.into(),
         }
     }
 
@@ -172,6 +186,7 @@ mod tests {
             SqlerError::modified_migration("file.sql", "test").exit_code(),
             4
         );
+        assert_eq!(SqlerError::migration_drift("test").exit_code(), 4);
         assert_eq!(SqlerError::timeout("test").exit_code(), 5);
     }
 
@@ -186,6 +201,10 @@ mod tests {
         assert_eq!(
             SqlerError::modified_migration("file.sql", "test").category(),
             "modified_migration"
+        );
+        assert_eq!(
+            SqlerError::migration_drift("test").category(),
+            "migration_drift"
         );
         assert_eq!(SqlerError::timeout("test").category(), "timeout");
     }

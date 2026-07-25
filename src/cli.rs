@@ -3,6 +3,7 @@
 //! This module defines the CLI structure and commands for the SQL tool.
 
 use clap::{Args, Parser, Subcommand};
+use std::ffi::OsString;
 use std::path::PathBuf;
 
 #[derive(Parser)]
@@ -14,7 +15,7 @@ EXIT CODES:
     1  Execution error (SQL syntax, constraint violation, configuration)
     2  Connection error (network, authentication - may be retryable)
     3  Lock contention (another migration is running)
-    4  Modified migration (file changed after being applied)
+    4  Migration drift (modified migration, or --check found pending/modified/missing migrations)
     5  Timeout exceeded
 ")]
 pub struct Cli {
@@ -63,6 +64,35 @@ pub struct Cli {
     pub command: Commands,
 }
 
+impl Cli {
+    /// Parse arguments and enforce conflicts that span a parent global argument
+    /// and a nested subcommand argument regardless of their command-line order.
+    pub fn try_parse_from<I, T>(itr: I) -> Result<Self, clap::Error>
+    where
+        I: IntoIterator<Item = T>,
+        T: Into<OsString> + Clone,
+    {
+        let cli = <Self as Parser>::try_parse_from(itr)?;
+        if cli.dry_run
+            && matches!(
+                &cli.command,
+                Commands::Migrate(MigrateArgs { check: true, .. })
+            )
+        {
+            return Err(clap::Error::raw(
+                clap::error::ErrorKind::ArgumentConflict,
+                "the argument '--dry-run' cannot be used with '--check'",
+            ));
+        }
+        Ok(cli)
+    }
+
+    /// Parse process arguments, printing clap errors and exiting on failure.
+    pub fn parse() -> Self {
+        Self::try_parse_from(std::env::args_os()).unwrap_or_else(|error| error.exit())
+    }
+}
+
 #[derive(Subcommand)]
 pub enum Commands {
     /// Create the database and user
@@ -95,6 +125,8 @@ pub enum Commands {
         are skipped, making this command safe to run multiple times (idempotent).\n\n\
         If a migration file has changed since it was applied, a warning is shown. \
         Use --force with a pattern to re-run a specific migration.\n\n\
+        Use --check to verify that migration files and the tracking ledger match \
+        exactly without modifying the database.\n\n\
         Use 'migrate down' to roll back migrations.")]
     Migrate(MigrateArgs),
 
@@ -142,6 +174,13 @@ pub struct MigrateArgs {
     #[arg(long, short = 't')]
     pub transaction: bool,
 
+    /// Verify migration state without executing migrations or creating the tracking table
+    #[arg(
+        long,
+        conflicts_with_all = ["pattern", "force", "status", "transaction", "dry_run"]
+    )]
+    pub check: bool,
+
     /// Skip advisory locking (use if locking causes issues in your environment)
     #[arg(long)]
     pub no_lock: bool,
@@ -152,6 +191,41 @@ pub struct MigrateArgs {
 
     #[command(subcommand)]
     pub command: Option<MigrateCommand>,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn migrate_check_conflicts_with_incompatible_arguments() {
+        for args in [
+            vec!["sqler", "migrate", "--check", "01"],
+            vec!["sqler", "migrate", "--check", "--force"],
+            vec!["sqler", "migrate", "--check", "--status"],
+            vec!["sqler", "migrate", "--check", "--transaction"],
+            vec!["sqler", "--dry-run", "migrate", "--check"],
+        ] {
+            assert!(
+                Cli::try_parse_from(&args).is_err(),
+                "expected arguments to conflict: {args:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn migrate_check_parses_in_human_and_json_modes() {
+        for args in [
+            vec!["sqler", "migrate", "--check"],
+            vec!["sqler", "--json", "migrate", "--check"],
+        ] {
+            let cli = Cli::try_parse_from(&args).expect("migrate --check should parse");
+            let Commands::Migrate(migrate) = cli.command else {
+                panic!("expected migrate command");
+            };
+            assert!(migrate.check);
+        }
+    }
 }
 
 /// Subcommands for migration operations

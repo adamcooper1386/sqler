@@ -102,6 +102,15 @@ This is critical for PostgreSQL function definitions which contain semicolons in
 - Skips already-applied migrations (idempotent execution)
 - Detects modified migrations via SHA-256 checksum comparison
 - `--status` flag shows migration state and rollback availability
+- `--check` performs fail-closed verification without mutating the database:
+  1. Resolves and scans the forward migration files using normal migration discovery
+  2. Connects with the configured connection and statement timeouts
+  3. Probes table existence with `SELECT to_regclass('_sqler_migrations') IS NOT NULL`
+  4. Reads ledger rows only when the table exists
+  5. Classifies disk-only files as `pending`, checksum matches as `applied`, checksum mismatches as `modified`, and ledger-only rows as `missing`
+  6. Passes only when the table exists and every entry is `applied`
+- Check mode does not call tracking-table creation, acquire an advisory lock, or execute database writes
+- Check output supports human classification lines and a single structured JSON document with all four summary counts
 - `--force` flag re-runs specific migration and updates checksum
 - `--transaction` flag wraps all pending migrations in single transaction
 - **Rollback support** via `migrate down` command:
@@ -136,6 +145,12 @@ This is critical for PostgreSQL function definitions which contain semicolons in
 ## Error Handling
 
 Uses `anyhow::Result` throughout for ergonomic error propagation with context.
+
+Process exit codes distinguish execution (1), connection (2), lock contention
+(3), migration drift (4), and timeout (5). Migration drift includes modified
+migrations during normal operation and any `pending`, `modified`, or `missing`
+classification reported by `migrate --check`; an absent tracking table is also
+drift.
 
 On database errors:
 1. Log connection diagnostics (env vars, masked URLs)

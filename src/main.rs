@@ -5,15 +5,16 @@
 
 use std::time::{Duration, Instant};
 
-use clap::Parser;
 use tracing_subscriber::EnvFilter;
 
 use sqler::error::{exit_codes, SqlerError};
 use sqler::operations::{
-    clean_db, create_db, drop_db, migrate, migrate_down, query, query_file, recreate_db, seed,
-    set_permissions,
+    clean_db, create_db, drop_db, migrate, migrate_check, migrate_down, query, query_file,
+    recreate_db, seed, set_permissions, CheckReport,
 };
-use sqler::output::{JsonOutput, SummaryInfo};
+use sqler::output::{
+    ErrorInfo, JsonOutput, MigrationState, Status, SummaryInfo, TimingInfo,
+};
 use sqler::{log_env_diagnostics, Cli, Commands, MigrateCommand};
 
 #[tokio::main]
@@ -68,7 +69,7 @@ fn init_tracing(cli: &Cli) {
 }
 
 /// Run the command with optional overall timeout
-async fn run_with_timeout(cli: &Cli) -> Result<(), SqlerError> {
+async fn run_with_timeout(cli: &Cli) -> Result<CommandOutcome, SqlerError> {
     if let Some(timeout_secs) = cli.timeout {
         let timeout = Duration::from_secs(timeout_secs);
         match tokio::time::timeout(timeout, run_command(cli)).await {
@@ -84,7 +85,12 @@ async fn run_with_timeout(cli: &Cli) -> Result<(), SqlerError> {
 }
 
 /// Run the specified command
-async fn run_command(cli: &Cli) -> Result<(), SqlerError> {
+enum CommandOutcome {
+    Done,
+    Check(CheckReport),
+}
+
+async fn run_command(cli: &Cli) -> Result<CommandOutcome, SqlerError> {
     // Helper to get database URL (required for most commands)
     let get_db_url = || -> Result<String, SqlerError> {
         cli.database_url.clone().ok_or_else(|| {
@@ -115,26 +121,37 @@ async fn run_command(cli: &Cli) -> Result<(), SqlerError> {
         Commands::CreateDb => {
             create_db(&get_root_url()?, dry_run, verbose)
                 .await
-                .map_err(SqlerError::from)
+                .map_err(SqlerError::from)?;
+            Ok(CommandOutcome::Done)
         }
         Commands::DropDb => {
             drop_db(&get_root_url()?, dry_run, verbose)
                 .await
-                .map_err(SqlerError::from)
+                .map_err(SqlerError::from)?;
+            Ok(CommandOutcome::Done)
         }
         Commands::RecreateDb => {
             recreate_db(&get_root_url()?, dry_run, verbose)
                 .await
-                .map_err(SqlerError::from)
+                .map_err(SqlerError::from)?;
+            Ok(CommandOutcome::Done)
         }
         Commands::CleanDb => {
             clean_db(&get_db_url()?, dry_run, verbose)
                 .await
-                .map_err(SqlerError::from)
+                .map_err(SqlerError::from)?;
+            Ok(CommandOutcome::Done)
         }
         Commands::Migrate(args) => {
-            // Check if this is a "migrate down" subcommand
-            if let Some(MigrateCommand::Down { count, to }) = &args.command {
+            if args.check && args.command.is_some() {
+                Err(SqlerError::execution(
+                    "--check cannot be combined with the 'down' subcommand",
+                ))
+            } else if args.check {
+                let report =
+                    migrate_check(&get_db_url()?, connect_timeout, statement_timeout).await?;
+                Ok(CommandOutcome::Check(report))
+            } else if let Some(MigrateCommand::Down { count, to }) = &args.command {
                 migrate_down(
                     &get_db_url()?,
                     *count,
@@ -146,7 +163,8 @@ async fn run_command(cli: &Cli) -> Result<(), SqlerError> {
                     dry_run,
                     verbose,
                 )
-                .await
+                .await?;
+                Ok(CommandOutcome::Done)
             } else {
                 // Regular migrate (forward)
                 migrate(
@@ -163,38 +181,47 @@ async fn run_command(cli: &Cli) -> Result<(), SqlerError> {
                     verbose,
                     cli.json,
                 )
-                .await
+                .await?;
+                Ok(CommandOutcome::Done)
             }
         }
         Commands::Seed { filename } => {
             seed(&get_db_url()?, &cli.env, filename.clone(), dry_run, verbose)
                 .await
-                .map_err(SqlerError::from)
+                .map_err(SqlerError::from)?;
+            Ok(CommandOutcome::Done)
         }
         Commands::SetPermissions => {
             set_permissions(&get_root_url()?, dry_run, verbose)
                 .await
-                .map_err(SqlerError::from)
+                .map_err(SqlerError::from)?;
+            Ok(CommandOutcome::Done)
         }
         Commands::Query { sql } => {
             query(&get_db_url()?, sql.clone(), dry_run, verbose)
                 .await
-                .map_err(SqlerError::from)
+                .map_err(SqlerError::from)?;
+            Ok(CommandOutcome::Done)
         }
         Commands::QueryFile { file } => {
             query_file(&get_db_url()?, file.clone(), dry_run, verbose)
                 .await
-                .map_err(SqlerError::from)
+                .map_err(SqlerError::from)?;
+            Ok(CommandOutcome::Done)
         }
     }
 }
 
 /// Handle the result of command execution
-fn handle_result(result: Result<(), SqlerError>, json_output: bool, duration: Duration) -> ! {
+fn handle_result(
+    result: Result<CommandOutcome, SqlerError>,
+    json_output: bool,
+    duration: Duration,
+) -> ! {
     let duration_ms = duration.as_millis() as u64;
 
     match result {
-        Ok(()) => {
+        Ok(CommandOutcome::Done) => {
             if json_output {
                 let output = JsonOutput::success()
                     .with_timing(duration_ms)
@@ -202,6 +229,79 @@ fn handle_result(result: Result<(), SqlerError>, json_output: bool, duration: Du
                 println!("{}", output.to_json());
             }
             std::process::exit(exit_codes::SUCCESS);
+        }
+        Ok(CommandOutcome::Check(report)) => {
+            let exit_code = if report.passed {
+                exit_codes::SUCCESS
+            } else {
+                exit_codes::MIGRATION_DRIFT
+            };
+
+            if json_output {
+                let error = report.failure_message.as_ref().map(|message| ErrorInfo {
+                    code: exit_codes::MIGRATION_DRIFT,
+                    category: "migration_drift".to_string(),
+                    message: message.clone(),
+                    details: None,
+                });
+                let output = JsonOutput {
+                    status: if report.passed {
+                        Status::Ok
+                    } else {
+                        Status::Error
+                    },
+                    migrations: Some(report.migrations),
+                    error,
+                    timing: Some(TimingInfo {
+                        total_ms: duration_ms,
+                        connection_ms: None,
+                    }),
+                    summary: Some(SummaryInfo {
+                        applied: Some(report.applied),
+                        pending: Some(report.pending),
+                        modified: Some(report.modified),
+                        missing: Some(report.missing),
+                        ..SummaryInfo::default()
+                    }),
+                };
+                println!("{}", output.to_json());
+            } else {
+                println!("Migration Check:");
+                println!("{:-<72}", "");
+                for migration in &report.migrations {
+                    let state = match migration.state {
+                        MigrationState::Applied => "applied",
+                        MigrationState::Pending => "pending",
+                        MigrationState::Modified => "modified",
+                        MigrationState::Missing => "missing",
+                        _ => unreachable!("check reports only classification states"),
+                    };
+                    let applied_at = migration
+                        .applied_at
+                        .as_deref()
+                        .map(|value| format!(" ({value})"))
+                        .unwrap_or_default();
+                    println!("  [{state}] {}{applied_at}", migration.filename);
+                }
+                println!("{:-<72}", "");
+                println!(
+                    "Summary: {} applied, {} pending, {} modified, {} missing",
+                    report.applied, report.pending, report.modified, report.missing
+                );
+                if report.passed {
+                    println!("PASS: migration files and tracking ledger match exactly");
+                } else {
+                    println!(
+                        "FAIL: {}",
+                        report
+                            .failure_message
+                            .as_deref()
+                            .unwrap_or("migration drift detected")
+                    );
+                }
+            }
+
+            std::process::exit(exit_code);
         }
         Err(e) => {
             let exit_code = e.exit_code();
